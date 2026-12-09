@@ -52,3 +52,34 @@ desktop.ini
 # 因此 Cargo.lock 必须入库（此处不忽略）。
 # vendor/ 为补丁 crate 源，构建需要，保持跟踪（不忽略）。
 # 注意：Tauri v2 生成代码位于 src-tauri/gen/（已在上方忽略），根目录无 /gen/。
+
+# ===== vendored 插件的 Android 构建产物（Gradle / Tauri 生成，不入库）=====
+# .gradle/ 是 Gradle 本机缓存（含 fileHashes 等二进制，跨机器无意义）；
+# build/ 是编译输出；.tauri/tauri-api 是 tauri android init 生成的 API 源码副本，
+# 由 CLI 重新生成；.cxx/ 是 NDK 中间产物。
+src-tauri/vendor/**/android/.gradle/
+src-tauri/vendor/**/android/build/
+src-tauri/vendor/**/android/.tauri/
+src-tauri/vendor/**/android/.cxx/
+
+# ===== vendored crates 的 cargo 下载残留（不入库）=====
+src-tauri/vendor/**/.cargo-ok
+src-tauri/vendor/**/.cargo_vcs_info.json
+src-tauri/vendor/**/Cargo.lock
+
+# ===== Android 本机构建配置 =====
+local.properties
+keystore.properties
+*.jks
+*.keystore
+
+# ===== 临时/调试残留 =====
+*.tmp
+*.bak
+*.orig
+*.rej
+
+# ===== 根 monorepo 的 lock 才是权威（workspaces 提升依赖），此处不重复入库 =====
+/package-lock.json
+__pycache__/
+*.py[cod]
