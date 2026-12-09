@@ -28,12 +28,19 @@ import './style.css'
 import '@xterm/xterm/css/xterm.css'
 // 移动端布局覆盖（全部规则以 html.jc-platform-mobile 为前缀，桌面端零命中）
 import './styles/mobile.css'
-import { isMobileWebview, platformType, setPlatformOverride } from '@/utils/platform'
+import { detectNavigationInsets, isMobileWebview, platformType, setPlatformOverride } from '@/utils/platform'
 import { appName } from '@/utils/edition'
 
 // 在 <html> 上打平台标记：移动端样式只认这一个开关，组件内无需再写平台判断
 if (isMobileWebview()) {
   document.documentElement.classList.add('jc-platform-mobile')
+  // 传统安卓三键导航栏会把 WebView 底部盖住（edge-to-edge 下 JS 量不到），
+  // 由原生读 WindowInsets 后打标记 + 写入实际高度，交给 mobile.css 统一避让。
+  void detectNavigationInsets().then((insets) => {
+    if (!insets.traditional || insets.bottomDp <= 0) return
+    document.documentElement.classList.add('jc-has-system-navbar')
+    document.documentElement.style.setProperty('--jc-system-navbar-bottom', `${insets.bottomDp}px`)
+  })
 }
 
 // ===== 浏览器访问防护 =====
@@ -222,3 +229,11 @@ watch(() => i18n.locale, (next) => {
 })
 
 app.mount('#app')
+// 首屏已由开屏动画（.jc-splash）接管：移除 index.html 里预置的开屏底色，
+// 让 html/body 回到 style.css 的应用底色，避免深蓝渐变从页面缝隙里透出来。
+document.getElementById('jc-boot-bg')?.remove()
+void router.isReady().then(() => {
+  requestAnimationFrame(() => {
+    document.documentElement.dataset.jcAppReady = 'true'
+  })
+})

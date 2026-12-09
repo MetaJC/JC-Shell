@@ -69,10 +69,10 @@
           @new-session="onNewSessionInFolder"
         />
       </template>
-      <div v-else class="text-center text-[var(--jc-text-muted)] text-xs mt-8">
-        <el-icon size="28" class="mb-2 opacity-50"><FolderOpened /></el-icon>
-        <div>暂无会话</div>
-        <div class="mt-1 opacity-60">点击工具栏 <span class="text-blue-400">+</span> 新建会话</div>
+      <div v-else class="empty-hosts">
+        <el-icon :size="40" class="opacity-50"><FolderOpened /></el-icon>
+        <div class="empty-hosts-title">暂无会话</div>
+        <div class="empty-hosts-hint">点击工具栏 <span class="text-blue-400">+</span> 新建会话</div>
       </div>
 
       <!-- 右键菜单 -->
@@ -1466,4 +1466,16 @@ onBeforeUnmount(() => {
 .el-message-box__headerbtn:hover .el-message-box__close {
   color: var(--jc-text) !important;
 }
+/* 空会话列表：文字与间距都比原 text-xs/mt-8 明显放大，避免拥挤感 */
+.empty-hosts {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  margin-top: 3.5rem;
+  text-align: center;
+  color: var(--jc-text-muted);
+}
+.empty-hosts-title { font-size: 16px; font-weight: 500; }
+.empty-hosts-hint { font-size: 14px; opacity: 0.68; }
 </style>

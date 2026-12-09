@@ -34,6 +34,7 @@ pub mod session_import_cmd;
 pub mod port_forward_cmd;
 pub mod telemetry_cmd;
 pub mod legal_agreement_cmd;
+pub mod lan_transfer_cmd;
 
 pub use terminal_cmd::*;
 pub use host_cmd::*;
@@ -54,3 +55,4 @@ pub use session_import_cmd::*;
 pub use port_forward_cmd::*;
 pub use telemetry_cmd::*;
 pub use legal_agreement_cmd::*;
+pub use lan_transfer_cmd::*;

@@ -16,7 +16,9 @@
 //! 作者：JC
 
 pub mod oauth_impl;
+pub mod qr_login;
 pub use oauth_impl::*;
+pub use qr_login::*;
 
 use crate::common::AppResult;
 use serde::{Deserialize, Serialize};
@@ -80,6 +82,10 @@ pub struct PhoneCaptchaData {
 pub enum AuthState {
     #[serde(rename = "anonymous")]
     Anonymous,
+    /// 本地曾存有凭证(用户登录过)但现已失效: 前端据此弹"登录状态已失效"提示。
+    /// 与 Anonymous 区分: Anonymous 表示从未登录(无本地凭证), 前端不弹窗。
+    #[serde(rename = "expired")]
+    Expired,
     #[serde(rename = "logging_in")]
     LoggingIn { login_url: String },
     #[serde(rename = "authenticated")]

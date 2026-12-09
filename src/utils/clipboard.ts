@@ -51,6 +51,33 @@ export async function readClipboardText(): Promise<string> {
   return ''
 }
 
+/**
+ * 读取剪贴板中的图片文件（文件对象而不是路径文本）。
+ * Tauri 剪贴板插件只支持文本；这里仅在浏览器 Clipboard API 可用时尝试，
+ * 失败就返回空数组，由调用方继续走纯文本粘贴。
+ */
+export async function readClipboardImageFiles(): Promise<File[]> {
+  try {
+    const clipboard = (navigator as any)?.clipboard
+    if (!clipboard?.read) return []
+    const items: any[] = await clipboard.read()
+    const files: File[] = []
+    for (let i = 0; i < items.length; i += 1) {
+      const item = items[i]
+      const type: string | undefined = Array.from(item.types || []).find(
+        (t: any) => typeof t === 'string' && t.startsWith('image/'),
+      ) as string | undefined
+      if (!type) continue
+      const blob: Blob = await item.getType(type)
+      const ext = type.split('/')[1]?.replace('jpeg', 'jpg') || 'png'
+      files.push(new File([blob], i === 0 ? `截图.${ext}` : `截图(${i}).${ext}`, { type }))
+    }
+    return files
+  } catch {
+    return []
+  }
+}
+
 /** 复制文本；开启剪贴板自动清除时，到期清除（仅当剪贴板仍为本次复制内容） */
 export async function copyText(text: string): Promise<void> {
   await writeClipboard(text)

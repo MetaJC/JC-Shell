@@ -261,6 +261,8 @@ where
 /// russh 会话句柄
 pub struct RusshSessionHandle {
     config: SshConfig,
+    /// 独立传输 SFTP 通道：与目录列表通道分开，避免大文件下载阻塞文件浏览。
+    transfer_sftp: tokio::sync::Mutex<Option<russh_sftp::client::SftpSession>>,
     /// SFTP 会话：**直接复用主 SSH 连接**（connect_ssh 在把 session 交给驱动任务前先开好子系统），
     /// 因此列目录/读文件无需重新拨号 + 重认证（原来每次都会 open_sftp_session 新建连接，很慢）。
     /// 元组第二项为「独立驱动句柄」：复用主连接的 SFTP 为 None（由主连接驱动任务复用），
@@ -292,6 +294,11 @@ impl SshSessionHandle for RusshSessionHandle {
 
     async fn close(&self) -> AppResult<()> {
         let _ = self.close_tx.send(());
+        let mut transfer_guard = self.transfer_sftp.lock().await;
+        if let Some(sftp) = transfer_guard.take() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), sftp.close()).await;
+        }
+        drop(transfer_guard);
         // 释放缓存的 SFTP 会话；若为「重拨」建立的独立连接，一并终止其驱动任务避免泄漏
         let mut guard = self.sftp.lock().await;
         if let Some((_s, drive)) = guard.take() {
@@ -339,6 +346,35 @@ impl SshSessionHandle for RusshSessionHandle {
     }
 
     async fn download_file(&self, app: &AppHandle, transfer_id: &str, remote_path: &str, local_path: &str, cancel: Arc<AtomicBool>) -> AppResult<()> {
+        if cancel.load(Ordering::Relaxed) {
+            return transfer::SftpDownloadReport::cancelled().finish(app, transfer_id);
+        }
+        let mut guard = self.transfer_sftp.lock().await;
+        if let Some(sftp) = guard.as_mut() {
+            let report = transfer::download_file_with_sftp(sftp, app, transfer_id, remote_path, local_path, cancel.clone()).await;
+            match &report.result {
+                Ok(()) => return report.finish(app, transfer_id),
+                Err(e) if matches!(e, AppError::Ssh(_)) => *guard = None,
+                Err(_) => return report.finish(app, transfer_id),
+            }
+        }
+        drop(guard);
+        if cancel.load(Ordering::Relaxed) {
+            return transfer::SftpDownloadReport::cancelled().finish(app, transfer_id);
+        }
+        let mut guard = self.sftp.lock().await;
+        if let Some((sftp, _drive)) = guard.as_mut() {
+            let report = transfer::download_file_with_sftp(sftp, app, transfer_id, remote_path, local_path, cancel.clone()).await;
+            match &report.result {
+                Ok(()) => return report.finish(app, transfer_id),
+                Err(e) if matches!(e, AppError::Ssh(_)) => {}
+                Err(_) => return report.finish(app, transfer_id),
+            }
+        }
+        drop(guard);
+        if cancel.load(Ordering::Relaxed) {
+            return transfer::SftpDownloadReport::cancelled().finish(app, transfer_id);
+        }
         transfer::download_file(&self.config, app, transfer_id, remote_path, local_path, cancel).await
     }
 
@@ -347,6 +383,35 @@ impl SshSessionHandle for RusshSessionHandle {
     }
 
     async fn download_path(&self, app: &AppHandle, transfer_id: &str, remote_path: &str, local_path: &str, cancel: Arc<AtomicBool>) -> AppResult<()> {
+        if cancel.load(Ordering::Relaxed) {
+            return transfer::SftpDownloadReport::cancelled().finish(app, transfer_id);
+        }
+        let mut guard = self.transfer_sftp.lock().await;
+        if let Some(sftp) = guard.as_mut() {
+            let report = transfer::download_path_with_sftp(sftp, app, transfer_id, remote_path, local_path, cancel.clone()).await;
+            match &report.result {
+                Ok(()) => return report.finish(app, transfer_id),
+                Err(e) if matches!(e, AppError::Ssh(_)) => *guard = None,
+                Err(_) => return report.finish(app, transfer_id),
+            }
+        }
+        drop(guard);
+        if cancel.load(Ordering::Relaxed) {
+            return transfer::SftpDownloadReport::cancelled().finish(app, transfer_id);
+        }
+        let mut guard = self.sftp.lock().await;
+        if let Some((sftp, _drive)) = guard.as_mut() {
+            let report = transfer::download_path_with_sftp(sftp, app, transfer_id, remote_path, local_path, cancel.clone()).await;
+            match &report.result {
+                Ok(()) => return report.finish(app, transfer_id),
+                Err(e) if matches!(e, AppError::Ssh(_)) => {}
+                Err(_) => return report.finish(app, transfer_id),
+            }
+        }
+        drop(guard);
+        if cancel.load(Ordering::Relaxed) {
+            return transfer::SftpDownloadReport::cancelled().finish(app, transfer_id);
+        }
         transfer::download_path(&self.config, app, transfer_id, remote_path, local_path, cancel).await
     }
 
@@ -857,6 +922,18 @@ pub async fn connect_ssh(
             None
         }
     };
+    // 再开一条独立 SFTP 通道用于上传下载；仍复用当前 SSH 连接，且不会锁住目录列表通道。
+    let transfer_sftp_on_conn = if sftp_on_conn.is_some() {
+        match tokio::time::timeout(Duration::from_secs(8), open_sftp_subsystem_on(&session)).await {
+            Ok(s) => s,
+            Err(_) => {
+                tracing::warn!("传输 SFTP 通道请求超时(8s)，下载将复用目录 SFTP 或回退独立连接");
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     // 关键：单独 spawn 一个 task 驱动 session（russh 需要持续 poll Handle）
     let session_drive_handle = tokio::spawn(async move {
@@ -976,6 +1053,7 @@ pub async fn connect_ssh(
     tracing::info!(%session_id, "SSH 会话建立完成，返回 handle");
     Ok(Box::new(RusshSessionHandle {
         config: ssh_config,
+        transfer_sftp: tokio::sync::Mutex::new(transfer_sftp_on_conn),
         // 复用主连接的 SFTP（驱动句柄为 None，由主连接驱动任务复用）
         sftp: tokio::sync::Mutex::new(sftp_on_conn.map(|s| (s, None))),
         input_tx,

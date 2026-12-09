@@ -31,11 +31,12 @@ use super::russh_impl::{exec_remote_command, open_exec_stream, open_sftp_session
 pub const CANCEL_MSG: &str = "传输已取消";
 
 fn err_cancelled() -> AppError {
-    AppError::Ssh(CANCEL_MSG.into())
+    AppError::Cancelled(CANCEL_MSG.into())
 }
 
 fn is_cancelled_err(e: &AppError) -> bool {
-    matches!(e, AppError::Ssh(m) if m == CANCEL_MSG)
+    matches!(e, AppError::Cancelled(_))
+        || matches!(e, AppError::Ssh(m) if m == CANCEL_MSG)
 }
 
 /// 传输进度事件载荷
@@ -106,6 +107,10 @@ impl TransferCtx {
         });
     }
 
+    fn transferred(&self) -> u64 {
+        self.transferred.load(Ordering::Relaxed)
+    }
+
     /// 收尾事件：成功/失败/取消都发 done（取消按 error=CANCEL_MSG 传递，前端识别为"已取消"）
     fn finish(&self, result: &AppResult<()>) {
         let (transferred, error) = match result {
@@ -149,15 +154,21 @@ fn walk_local_files(root: &std::path::Path) -> AppResult<Vec<(String, u64)>> {
 }
 
 /// 递归遍历远程目录，返回 (相对路径[/分隔], 字节数)
-async fn walk_remote_files(sftp: &russh_sftp::client::SftpSession, root: &str) -> AppResult<Vec<(String, u64)>> {
+async fn walk_remote_files(sftp: &russh_sftp::client::SftpSession, root: &str, cancel: &AtomicBool) -> AppResult<Vec<(String, u64)>> {
     let mut out = Vec::new();
     let mut stack: Vec<(String, String)> = vec![(root.to_string(), String::new())];
     while let Some((dir, rel_prefix)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(err_cancelled());
+        }
         let rd = sftp
             .read_dir(dir.clone())
             .await
             .map_err(|e| AppError::Ssh(format!("读取远程目录失败 {dir}: {e}")))?;
         for entry in rd {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(err_cancelled());
+            }
             let rel = if rel_prefix.is_empty() {
                 entry.file_name()
             } else {
@@ -356,12 +367,12 @@ async fn copy_file_from_remote(
         .open(remote_path)
         .await
         .map_err(|e| AppError::Ssh(format!("打开远程文件失败 {remote_path}: {e}")))?;
+    ctx.check_cancel()?;
     if let Some(parent) = std::path::Path::new(local_path).parent() {
         tokio::fs::create_dir_all(parent).await.ok();
     }
-    let mut file = tokio::fs::File::create(local_path)
-        .await
-        .map_err(|e| AppError::Ssh(format!("创建本地文件失败 {local_path}: {e}")))?;
+    ctx.check_cancel()?;
+    let mut file = tokio::fs::File::create(local_path).await?;
     let result: AppResult<()> = async {
         // 块大小 1MB：降低 SFTP 请求-响应往返次数（内网大文件吞吐关键），SSH 协议层会自动分片
         let mut buf = vec![0u8; 1024 * 1024];
@@ -374,9 +385,7 @@ async fn copy_file_from_remote(
             if n == 0 {
                 break;
             }
-            file.write_all(&buf[..n])
-                .await
-                .map_err(|e| AppError::Ssh(format!("写入本地文件失败: {e}")))?;
+            file.write_all(&buf[..n]).await?;
             ctx.add(n as u64);
         }
         // 显式关闭远端读句柄（原因同 copy_file_to_remote 的注释）
@@ -469,6 +478,7 @@ async fn download_dir_via_sftp(
     local_root: &std::path::Path,
 ) -> AppResult<()> {
     let result: AppResult<()> = async {
+        ctx.check_cancel()?;
         for (rel, _) in files {
             ctx.check_cancel()?;
             let local = local_root.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -479,6 +489,84 @@ async fn download_dir_via_sftp(
     }
     .await;
     result
+}
+
+pub(crate) struct SftpDownloadReport {
+    total: u64,
+    transferred: u64,
+    pub(crate) result: AppResult<()>,
+}
+
+impl SftpDownloadReport {
+    pub(crate) fn cancelled() -> Self {
+        Self { total: 0, transferred: 0, result: Err(err_cancelled()) }
+    }
+
+    pub(crate) fn finish(self, app: &AppHandle, transfer_id: &str) -> AppResult<()> {
+        let error = self.result.as_ref().err().map(|e| e.to_string());
+        let transferred = if error.is_some() { self.transferred } else { self.total };
+        let _ = app.emit("transfer-progress", TransferProgressPayload {
+            transfer_id: transfer_id.to_string(),
+            transferred,
+            total: self.total,
+            done: true,
+            error,
+        });
+        self.result
+    }
+}
+
+/// 在当前 SSH 连接上增开的 SFTP 通道中下载，避免服务器限制第二条 SSH 连接。
+pub(crate) async fn download_file_with_sftp(
+    sftp: &russh_sftp::client::SftpSession,
+    app: &AppHandle,
+    transfer_id: &str,
+    remote_path: &str,
+    local_path: &str,
+    cancel: Arc<AtomicBool>,
+) -> SftpDownloadReport {
+    let total = sftp.metadata(remote_path).await.map(|m| m.len()).unwrap_or(0);
+    let ctx = TransferCtx::new(app, transfer_id, total, cancel);
+    let result = copy_file_from_remote(&ctx, sftp, remote_path, local_path).await;
+    SftpDownloadReport { total, transferred: ctx.transferred(), result }
+}
+
+pub(crate) async fn download_path_with_sftp(
+    sftp: &russh_sftp::client::SftpSession,
+    app: &AppHandle,
+    transfer_id: &str,
+    remote_path: &str,
+    local_path: &str,
+    cancel: Arc<AtomicBool>,
+) -> SftpDownloadReport {
+    let metadata = match sftp
+        .metadata(remote_path)
+        .await
+    {
+        Ok(metadata) => metadata,
+        Err(e) => {
+            return SftpDownloadReport {
+                total: 0,
+                transferred: 0,
+                result: Err(AppError::Ssh(format!("读取远程路径失败 {remote_path}: {e}"))),
+            }
+        }
+    };
+    if !metadata.file_type().is_dir() {
+        let total = metadata.len();
+        let ctx = TransferCtx::new(app, transfer_id, total, cancel);
+        let result = copy_file_from_remote(&ctx, sftp, remote_path, local_path).await;
+        return SftpDownloadReport { total, transferred: ctx.transferred(), result };
+    }
+    let files = match walk_remote_files(sftp, remote_path, &cancel).await {
+        Ok(files) => files,
+        Err(e) => return SftpDownloadReport { total: 0, transferred: 0, result: Err(e) },
+    };
+    let total: u64 = files.iter().map(|(_, s)| s).sum();
+    let ctx = TransferCtx::new(app, transfer_id, total, cancel);
+    let local_root = std::path::PathBuf::from(local_path);
+    let result = download_dir_via_sftp(sftp, &ctx, &files, remote_path, &local_root).await;
+    SftpDownloadReport { total, transferred: ctx.transferred(), result }
 }
 
 // ===== base64 兜底通道：文件/目录 =====
@@ -818,11 +906,21 @@ pub(crate) async fn download_path(
     match open_sftp_session(config).await? {
         Some((sftp, drive)) => {
             // 单会话内完成：类型判断 → 目录遍历 → 逐文件拉取（避免重复建连）
-            let is_dir = sftp
+            let is_dir = match sftp
                 .metadata(remote_path)
                 .await
-                .map(|m| m.file_type().is_dir())
-                .map_err(|e| AppError::Ssh(format!("读取远程路径失败 {remote_path}: {e}")))?;
+            {
+                Ok(m) => m.file_type().is_dir(),
+                Err(e) => {
+                    let _ = sftp.close().await;
+                    drive.abort();
+                    return SftpDownloadReport {
+                        total: 0,
+                        transferred: 0,
+                        result: Err(AppError::Ssh(format!("读取远程路径失败 {remote_path}: {e}"))),
+                    }.finish(app, transfer_id);
+                }
+            };
             if !is_dir {
                 let total = sftp.metadata(remote_path).await.map(|m| m.len()).unwrap_or(0);
                 let ctx = TransferCtx::new(app, transfer_id, total, cancel);
@@ -832,7 +930,7 @@ pub(crate) async fn download_path(
                 ctx.finish(&result);
                 return result;
             }
-            let walk = walk_remote_files(&sftp, remote_path).await;
+            let walk = walk_remote_files(&sftp, remote_path, &cancel).await;
             match walk {
                 Ok(files) => {
                     let total: u64 = files.iter().map(|(_, s)| s).sum();
@@ -846,7 +944,7 @@ pub(crate) async fn download_path(
                 Err(e) => {
                     let _ = sftp.close().await;
                     drive.abort();
-                    Err(e)
+                    SftpDownloadReport { total: 0, transferred: 0, result: Err(e) }.finish(app, transfer_id)
                 }
             }
         }

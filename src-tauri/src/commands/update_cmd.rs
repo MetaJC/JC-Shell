@@ -191,6 +191,15 @@ pub async fn install_update(
             )
         };
 
+        // V2 系统服务版（per-machine）：安装包需管理员权限，普通权限 GUI 直接跑会弹 UAC。
+        // 走安装时注册的 SYSTEM 计划任务「JC Shell Update Helper」静默安装。
+        if get_install_scope() == "system" && try_system_update_helper(&path) {
+            tracing::info!("已触发 SYSTEM 更新助手静默安装: {path}");
+            tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+            app.exit(0);
+            return Ok(());
+        }
+
         // 统一走助手脚本：**先等本进程真正退出，再静默安装，最后拉起应用**。
         // 关键点：正式版安装时，被替换的 exe 就是正在运行的这个进程；若安装程序在进程退出前动手，
         // 会因文件锁失败（开发态跑的是 target/debug 下另一个 exe，没有这个冲突，所以"本地 OK、线上挂"）。
@@ -219,6 +228,35 @@ pub async fn install_update(
     app.exit(0);
     Ok(())
 }
+
+/// V2 系统服务版：写 pending 文件 + 触发 SYSTEM 更新助手计划任务。
+/// 返回 false 表示任务不存在/触发失败，调用方回退到普通助手。
+#[cfg(windows)]
+fn try_system_update_helper(installer_path: &str) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let shared = crate::common::paths::lan_shared_dir();
+    if std::fs::create_dir_all(&shared).is_err() { return false; }
+    let pending = shared.join("update-pending.txt");
+    // 路径用 UTF-8 写入；助手 PowerShell 用 Get-Content -Raw 读取。
+    if std::fs::write(&pending, installer_path.as_bytes()).is_err() { return false; }
+
+    let mut cmd = std::process::Command::new("schtasks");
+    cmd.args(["/Run", "/TN", "JC Shell Update Helper"])
+        .creation_flags(CREATE_NO_WINDOW);
+    match cmd.status() {
+        Ok(s) if s.success() => true,
+        other => {
+            tracing::warn!("触发 SYSTEM 更新助手失败: {other:?}");
+            let _ = std::fs::remove_file(&pending);
+            false
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn try_system_update_helper(_installer_path: &str) -> bool { false }
 
 /// 以「脱离父进程」的方式拉起一个进程（主进程随后 exit 不会把它一起带走）
 #[cfg(windows)]

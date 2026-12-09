@@ -36,8 +36,9 @@ export const MOBILE_DEFAULT_DOCK_PAGE = 'sessions'
 /**
  * 移动端底部导航的页面顺序（与 MobileTabBar 的 5 项一一对应）。
  * 左右滑动切页依赖这份顺序取「上一页 / 下一页」，故放在 store 里作为单一真相源。
+ * 仪表盘已从底部导航移入终端页快捷操作，不参与左右滑动切页。
  */
-export const MOBILE_PAGE_ORDER = ['sessions', 'terminal', 'sftp', 'dashboard', 'profile'] as const
+export const MOBILE_PAGE_ORDER = ['sessions', 'terminal', 'lanTransfer', 'sftp', 'profile'] as const
 
 /** 移动端子页面（目前只有会话编辑页；后续可扩展更多） */
 export interface MobileSubPage {

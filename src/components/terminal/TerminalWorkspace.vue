@@ -115,6 +115,7 @@
       @toggle-fullscreen="toggleFullscreen"
       @reconnect="reconnectActive"
       @clear="clearActiveTerminal"
+      @open-dashboard="dockStore.setActivePage('dashboard')"
     />
 
     <!-- 左下角系统状态条：CPU / 内存 / 磁盘 占用率 + 网络上下行实时速率

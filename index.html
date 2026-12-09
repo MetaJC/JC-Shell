@@ -16,6 +16,23 @@
     -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <title>JC Shell</title>
+    <!--
+      预置「开屏底色」（id=jc-boot-bg，首屏挂载后由 src/main.ts 移除）：
+      WebView 拿到 HTML 的第一帧就铺开屏渐变，不必等 Vue 挂载。
+      色值与 src/styles/mobile.css 的 .jc-splash 完全一致，也与 Android 原生窗口背景
+      （res/drawable/splash_bg.xml）一致 —— 「窗口背景 → 首帧 → 开屏动画」是一条连续渐变。
+      用 !important 是为了压过 style.css 里 html/body 的 --jc-bg，移除后即恢复正常底色。
+    -->
+    <style id="jc-boot-bg">
+      html, body {
+        background-color: #0b1622 !important;
+        background-image:
+          radial-gradient(120% 80% at 50% -10%, #14304a 0%, rgba(20, 48, 74, 0) 60%),
+          linear-gradient(180deg, #0b1622 0%, #0e1c2a 55%, #0a141f 100%) !important;
+        background-repeat: no-repeat !important;
+        background-attachment: fixed !important;
+      }
+    </style>
   </head>
   <body>
     <div id="app"></div>

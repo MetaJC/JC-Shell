@@ -789,6 +789,12 @@ async function checkUpdate(): Promise<void> {
   }
 }
 
+/** 离线暂存天数写入共享目录，GUI 与常驻服务读取同一份配置 */
+function onRetentionDaysChange(days: number | undefined) {
+  const d = Math.min(30, Math.max(1, Number(days) || 7))
+  void invoke('lan_set_outbox_retention_days', { days: d }).catch(() => { /* ignore */ })
+}
+
 // ===== 恢复默认设置（通用 → 重置设置） =====
 /** 二次确认后把所有设置项恢复默认；会话/主机数据不受影响 */
 async function onResetSettings(): Promise<void> {
@@ -1079,6 +1085,30 @@ const userInitial = computed(() => {
                 <el-form-item>
                   <template #label><span>{{ t('settings.general.startup.confirmOnExit') }}</span></template>
                   <el-switch v-model="settings.confirmOnExit" />
+                </el-form-item>
+                <el-form-item>
+                  <template #label>
+                    <span>离线文件暂存保留天数</span>
+                    <el-tooltip placement="top" content="发给离线设备的文件会暂存在本机，对方上线后自动发送；超过该天数自动清理。范围 1~30 天。">
+                      <el-icon style="margin-left:4px;color:var(--text-3);"><InfoFilled /></el-icon>
+                    </el-tooltip>
+                  </template>
+                  <el-input-number v-model="settings.lanOutboxRetentionDays" :min="1" :max="30" :step="1"
+                    @change="onRetentionDaysChange" />
+                </el-form-item>
+              </el-form>
+            </div>
+            <div class="section" v-if="isMobile">
+              <div class="section-title">{{ t('settings.general.lanKeepalive.title') }}</div>
+              <el-form label-width="220" label-position="left">
+                <el-form-item>
+                  <template #label>
+                    <span>{{ t('settings.general.lanKeepalive.background') }}</span>
+                    <el-tooltip placement="top" :content="t('settings.general.lanKeepalive.backgroundHint')">
+                      <el-icon style="margin-left:4px;color:var(--text-3);"><InfoFilled /></el-icon>
+                    </el-tooltip>
+                  </template>
+                  <el-switch v-model="settings.keepaliveInBackground" />
                 </el-form-item>
               </el-form>
             </div>

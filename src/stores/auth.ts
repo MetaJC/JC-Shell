@@ -32,6 +32,7 @@ export interface UserInfo {
 /** 登录态 */
 export type AuthState =
   | { status: 'anonymous' }
+  | { status: 'expired' }
   | { status: 'logging_in'; login_url: string }
   | { status: 'authenticated'; user: UserInfo }
 
@@ -45,6 +46,10 @@ export const useAuthStore = defineStore('auth', () => {
   const errorMsg = ref('')
   /** 登录态是否已从 KeyChain/后端读回; 未读回前无法判断数据归属哪个账号 */
   const resolved = ref(false)
+  /** 启动校验结果为"曾登录但失效"时置 true, 驱动全局弹窗; 关闭/重新登录/状态变化时复位 */
+  const loginExpired = ref(false)
+  /** 勾选「不再提示」后为 true：登录态仍失效但不再打断用户 */
+  const suppressExpired = ref(false)
 
   let unlistenStateChanged: UnlistenFn | null = null
   let unlistenLoginError: UnlistenFn | null = null
@@ -76,6 +81,11 @@ export const useAuthStore = defineStore('auth', () => {
     } finally {
       pending = null
     }
+    // 启动校验结果为"曾登录但失效"时置位, 触发全局弹窗; 首次打开/未登录不会到这(状态为 anonymous)
+    try {
+      suppressExpired.value = await invoke<boolean>('get_login_expired_suppressed')
+    } catch { suppressExpired.value = false }
+    loginExpired.value = state.value.status === 'expired' && !suppressExpired.value
   }
 
   /** 发起登录: 启动本地回调 + 打开浏览器 */
@@ -128,6 +138,8 @@ export const useAuthStore = defineStore('auth', () => {
     unlistenStateChanged = await safeListen<AuthState>('auth_state_changed', (payload) => {
       state.value = payload
       loading.value = false
+      // 任一真实状态变化(非 expired)都复位弹窗标志, 避免重新登录/登出后再次弹出
+      if (payload.status !== 'expired') loginExpired.value = false
       // 登录成功后，若存在待提交的协议同意记录（OAuth 流程在门禁处已勾选），上报后端落库
       if (payload.status === 'authenticated') {
         void useConsentStore().submitIfPending()
@@ -158,10 +170,20 @@ export const useAuthStore = defineStore('auth', () => {
   /** 清除错误提示 */
   function clearError() { errorMsg.value = '' }
 
+  /** 关闭"登录状态已失效"弹窗(仅隐藏, 不清除本地凭证; 再次启动校验若仍失效会重新弹出) */
+  function dismissExpired() { loginExpired.value = false }
+
+  /** 勾选/取消「不再提示」：写入数据目录，重装软件后由卸载器清除而恢复提示 */
+  async function setSuppressExpired(value: boolean) {
+    suppressExpired.value = value
+    if (value) loginExpired.value = false
+    try { await invoke('set_login_expired_suppressed', { value }) } catch { /* ignore */ }
+  }
+
   return {
-    state, loading, errorMsg, resolved,
+    state, loading, errorMsg, resolved, loginExpired, suppressExpired,
     isAuthenticated, user, isLoggingIn,
-    load, startLogin, cancelLogin, logout, clearError,
+    load, startLogin, cancelLogin, logout, clearError, dismissExpired, setSuppressExpired,
     subscribeEvents, unsubscribeEvents
   }
 })

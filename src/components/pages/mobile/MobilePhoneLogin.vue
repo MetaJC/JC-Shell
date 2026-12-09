@@ -27,6 +27,7 @@ import { invoke } from '@/api'
 import { useAuthStore } from '@/stores/auth'
 import { useConsentStore } from '@/stores/consent'
 import { useI18nStore } from '@/stores/i18n'
+import { useQrLoginStore } from '@/stores/qrLogin'
 import SlideCaptcha from '@/components/auth/SlideCaptcha.vue'
 import InAppPage from '@/components/legal/InAppPage.vue'
 
@@ -167,6 +168,18 @@ async function onLogin() {
     await invoke('phone_login', args)
     // 登录态由 Rust 端持久化（移动端仅文件备份）；重新拉取一次以同步全局 store
     await auth.load()
+    // 扫码登录场景：手机之前扫了 PC 二维码但未登录，登录后自动完成确认
+    const qr = useQrLoginStore()
+    if (qr.pendingTicket) {
+      const ticket = qr.pendingTicket
+      qr.pendingTicket = ''
+      try {
+        await invoke('qr_confirm', { ticket })
+        ElMessage.success(t('qrScan.success'))
+      } catch (e: any) {
+        ElMessage.error(e?.message || t('qrScan.error'))
+      }
+    }
     close()
   } catch (e: any) {
     ElMessage.error(e?.message || t('user.phoneLogin.loginFail'))

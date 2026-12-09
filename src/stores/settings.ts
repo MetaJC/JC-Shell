@@ -42,6 +42,10 @@ export interface AppSettings {
   autoLaunch: boolean
   minimizeToTray: boolean
   confirmOnExit: boolean
+  /** 局域网互传：发给离线设备的暂存保留天数（1~30，默认 7） */
+  lanOutboxRetentionDays: number
+  /** 移动端：切到后台后是否保持互传连接（前台保活服务 + 常驻通知）。关闭后仅在有传输进行中时短暂保活 */
+  keepaliveInBackground: boolean
   // ===== 交互 =====
   /** 多屏协同（批量模式）的开启方式；仅在分屏模式下生效 */
   multiSyncTrigger: 'doubleCtrl' | 'longCtrl' | 'alwaysOn' | 'alwaysOff'
@@ -123,6 +127,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   // 通过任务栏托盘图标右键"显示 JC Shell"恢复，"退出 JC Shell"彻底退出。
   minimizeToTray: true,
   confirmOnExit: true,
+  lanOutboxRetentionDays: 7,
+  // 默认开启：保持旧行为，切后台仍维持互传连接；用户可关闭以去掉常驻保活通知
+  keepaliveInBackground: true,
   multiSyncTrigger: 'doubleCtrl',
   fsToolbarToggle: 'singleAlt',
   updateChannel: 'stable',
@@ -160,7 +167,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
 
   shortcuts: { ...SHORTCUT_DEFAULT },
 
-  baseFontSize: 14,
+  baseFontSize: 16,
   terminalFont: 'JetBrains Mono',
   followDpi: true,
   uiScale: 100,
@@ -231,6 +238,15 @@ function load(): AppSettings {
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}') as Partial<AppSettings>
     migrateSideDockPinnedDefault(saved)
+    // 老版本默认 14px 偏小：仅对从未主动改过字号（仍为 14）的用户上调到 16px，
+    // 用独立标记保证只迁移一次，用户之后手动调回 14 不会被再次覆盖。
+    const fontMigrated = 'jc_shell_font_boost_v1'
+    if (!localStorage.getItem(fontMigrated)) {
+      if (saved.baseFontSize === undefined || saved.baseFontSize === 14) {
+        merged.baseFontSize = 16
+      }
+      localStorage.setItem(fontMigrated, '1')
+    }
     for (const key of Object.keys(DEFAULT_SETTINGS) as (keyof AppSettings)[]) {
       const v = saved[key]
       if (v === undefined || v === null) continue

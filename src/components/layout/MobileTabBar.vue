@@ -29,8 +29,20 @@
       :aria-current="activePage === item.key ? 'page' : undefined"
       @click="onSelect(item)"
     >
-      <el-icon :size="22" class="m-tabbar__icon"><component :is="item.icon" /></el-icon>
+      <!-- 本地互传：与桌面端 SideDock 使用同一支「PC + 手机 + 双向箭头」图标 -->
+      <svg v-if="item.key === 'lanTransfer'" viewBox="0 0 24 24" width="22" height="22"
+        fill="none" stroke="currentColor" stroke-width="1.6" class="m-tabbar__icon" aria-hidden="true">
+        <rect x="1.5" y="3.5" width="13" height="9" rx="1.5" />
+        <path d="M5 16h6M8 12.5V16" stroke-linecap="round" />
+        <rect x="16.5" y="9" width="6" height="12" rx="1.5" />
+        <path d="M18.5 18.5h2" stroke-linecap="round" />
+        <path d="M13 6.5h5m-1.8-2 1.8 2-1.8 2" stroke-linecap="round" stroke-linejoin="round" />
+      </svg>
+      <el-icon v-else :size="22" class="m-tabbar__icon"><component :is="item.icon" /></el-icon>
       <span class="m-tabbar__label">{{ t(item.labelKey) }}</span>
+      <span v-if="item.key === 'lanTransfer' && unread.lanTotal" class="m-tabbar__badge">
+        {{ unread.lanTotal > 99 ? '99+' : unread.lanTotal }}
+      </span>
     </button>
   </nav>
 </template>
@@ -43,17 +55,20 @@
  * 5 个入口（顺序与产品定义一致）：
  *   会话  —— 会话列表，连接入口；点会话即连上并切到终端
  *   终端  —— 终端页，当前前台终端的完整视图
+ *   互传  —— 局域网直连传输，跟随当前设备
  *   SFTP  —— 该主机的文件管理，默认打开「当前选中终端」对应主机的目录，并与终端目录同步
- *   仪表盘 —— 设备信息看板，同样跟随当前选中终端
  *   我的  —— 账号 / 设置 / 关于等入口聚合
+ *
+ * 仪表盘不再占用底部入口，改由终端页右下角快捷操作进入，返回键回到终端。
  *
  * 实现要点：与桌面端 SideDock 共用同一个 dock store（`activePage` 是「哪一页在前台」的唯一真相），
  * 因此两个平台下页面切换语义完全一致，只是导航形态不同（底部横排 vs 左侧竖排）。
  */
 import { computed, markRaw, type Component } from 'vue'
-import { ChatLineSquare, FolderOpened, Monitor, Odometer, User } from '@element-plus/icons-vue'
+import { ChatLineSquare, FolderOpened, Monitor, User, SwitchButton } from '@element-plus/icons-vue'
 import { useDockStore } from '@/stores/dock'
 import { useI18nStore } from '@/stores/i18n'
+import { useUnreadStore } from '@/stores/unread'
 
 interface TabItem {
   key: string
@@ -63,6 +78,7 @@ interface TabItem {
 }
 
 const dockStore = useDockStore()
+const unread = useUnreadStore()
 const t = useI18nStore().t
 
 const activePage = computed(() => dockStore.activePage)
@@ -73,8 +89,8 @@ const activePage = computed(() => dockStore.activePage)
 const items: TabItem[] = [
   { key: 'sessions', labelKey: 'mnav.sessions', icon: markRaw(ChatLineSquare) },
   { key: 'terminal', labelKey: 'mnav.terminal', icon: markRaw(Monitor) },
+  { key: 'lanTransfer', labelKey: 'mnav.lanTransfer', icon: markRaw(SwitchButton) },
   { key: 'sftp', labelKey: 'mnav.sftp', icon: markRaw(FolderOpened) },
-  { key: 'dashboard', labelKey: 'mnav.dashboard', icon: markRaw(Odometer) },
   { key: 'profile', labelKey: 'mnav.profile', icon: markRaw(User) },
 ]
 

@@ -76,7 +76,27 @@
               <path d="M6.5 8.5l3 2.5-3 2.5" stroke-linecap="round" stroke-linejoin="round" />
               <path d="M12.5 13.5h5" stroke-linecap="round" />
             </svg>
+            <!-- 本地互传：PC + 手机 + 双向箭头，一眼可读「设备间互传」 -->
+            <svg
+              v-else-if="item.key === 'lanTransfer'"
+              viewBox="0 0 24 24"
+              :width="ICON_SIZE"
+              :height="ICON_SIZE"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.6"
+              aria-hidden="true"
+            >
+              <rect x="1.5" y="3.5" width="13" height="9" rx="1.5" />
+              <path d="M5 16h6M8 12.5V16" stroke-linecap="round" />
+              <rect x="16.5" y="9" width="6" height="12" rx="1.5" />
+              <path d="M18.5 18.5h2" stroke-linecap="round" />
+              <path d="M13 6.5h5m-1.8-2 1.8 2-1.8 2" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
             <el-icon v-else :size="ICON_SIZE"><component :is="item.icon" /></el-icon>
+            <span v-if="item.key === 'lanTransfer' && unread.lanTotal" class="side-dock__badge">
+              {{ unread.lanTotal > 99 ? '99+' : unread.lanTotal }}
+            </span>
           </button>
         </el-tooltip>
       </div>
@@ -103,13 +123,15 @@
 /**
  * 侧边 Dock 栏（窗口最左缘，贯穿全高的竖条）
  * 作者：JC
- * 目前只实现「外观 + 自动隐藏/固定显示」的交互与占位按钮，具体功能后续接入。
+ * 实现外观、自动隐藏/固定显示与常用入口按钮，按钮行为已接入对应页面或设置。
  */
 import { computed, onBeforeUnmount, ref, type Component } from 'vue'
 import { Switch, UploadFilled, Setting } from '@element-plus/icons-vue'
 import { useSettingsStore } from '@/stores/settings'
 import { useI18nStore } from '@/stores/i18n'
 import { useDockStore } from '@/stores/dock'
+import { useLanTransferStore } from '@/stores/lanTransfer'
+import { useUnreadStore } from '@/stores/unread'
 import { openSettings } from '@/composables/useSettingsOpener'
 import UserAvatar from '@/components/user/UserAvatar.vue'
 import { SIDE_DOCK_WIDTH as DOCK_WIDTH, SIDE_DOCK_HINT_WIDTH as HINT_WIDTH } from './sideDockConfig'
@@ -130,6 +152,8 @@ const CLOSE_DELAY = 600
 
 const settings = useSettingsStore()
 const dockStore = useDockStore()
+const lanTransferStore = useLanTransferStore()
+const unread = useUnreadStore()
 const t = useI18nStore().t
 
 /** 当前选中的页面（Dock 按钮即页面 Tab，选中项高亮） */
@@ -179,6 +203,9 @@ function togglePin() {
 /** 切换页面：Dock 按钮即页面 Tab */
 function onItemClick(item: DockItem) {
   dockStore.setActivePage(item.key)
+  if (item.key === 'lanTransfer' && !lanTransferStore.isMobile) {
+    void lanTransferStore.markAllSessionsRead()
+  }
 }
 
 /** 设置：打开统一设置窗口（与头像菜单「设置」、Ctrl+, 完全一致） */
@@ -191,6 +218,7 @@ const dockItems: DockItem[] = [
   { key: 'terminal', labelKey: 'dock.terminal' },
   { key: 'ftp', labelKey: 'dock.ftp', icon: UploadFilled },
   { key: 'portForward', labelKey: 'dock.portForward', icon: Switch },
+  { key: 'lanTransfer', labelKey: 'dock.lanTransfer' },
 ]
 
 onBeforeUnmount(clearTimers)
@@ -329,6 +357,22 @@ onBeforeUnmount(clearTimers)
   color: var(--jc-text);
   cursor: pointer;
   transition: background 0.15s ease, color 0.15s ease;
+}
+.side-dock__item { position: relative; }
+.side-dock__badge {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: #e5484d;
+  color: #fff;
+  font-size: 10px;
+  line-height: 16px;
+  text-align: center;
+  box-sizing: border-box;
 }
 .side-dock__item:hover {
   background: var(--jc-bg-hover);

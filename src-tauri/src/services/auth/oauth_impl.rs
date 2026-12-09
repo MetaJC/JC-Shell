@@ -98,7 +98,12 @@ impl OAuthClient {
         self.inner.cfg.read().await.clone()
     }
 
-    async fn post_json<T: serde::de::DeserializeOwned>(
+    /// 共享 HTTP 客户端（扫码登录复用同一防 WAF 默认头）
+    pub(crate) fn http(&self) -> &HttpClient {
+        &self.inner.http
+    }
+
+    pub(crate) async fn post_json<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         body: serde_json::Value,
@@ -134,7 +139,7 @@ impl OAuthClient {
     }
 
     /// 带 Bearer Token 的 GET 请求
-    async fn get_json<T: serde::de::DeserializeOwned>(
+    pub(crate) async fn get_json<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
         access_token: &str,
@@ -170,7 +175,7 @@ impl OAuthClient {
     }
 
     /// 公开 GET 请求（无需 Bearer Token），用于滑块验证码拉取等 permitAll 接口
-    async fn get_public_json<T: serde::de::DeserializeOwned>(
+    pub(crate) async fn get_public_json<T: serde::de::DeserializeOwned>(
         &self,
         path: &str,
     ) -> AppResult<ApiData<T>> {
@@ -266,7 +271,7 @@ impl OAuthClient {
 
     /// 持久化 token：KeyChain 为主存储，数据目录文件为备份。
     /// 两者其一成功即视为持久化成功 —— 这样 KeyChain 不可用时仍能跨进程保持登录态。
-    fn store_tokens(access: &str, refresh: &str, expires_in: u64) -> AppResult<()> {
+    pub(crate) fn store_tokens(access: &str, refresh: &str, expires_in: u64) -> AppResult<()> {
         // 存储绝对过期时间戳
         let expiry = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -312,7 +317,7 @@ impl OAuthClient {
     }
 
     /// 将 token 写入内存缓存（供 load_access_token_cached 使用）
-    async fn cache_access_token(&self, token: &str) {
+    pub(crate) async fn cache_access_token(&self, token: &str) {
         let mut cache = self.inner.cached_access_token.write().await;
         *cache = Some(token.to_string());
     }
@@ -659,7 +664,9 @@ impl AuthService for OAuthClient {
                 }
                 // 注意: 不在此清空 token —— 后端重启/网络抖动属瞬时故障,
                 // 保留 refresh_token 以便下次启动恢复; 显式登出才会清除。
-                Ok(AuthState::Anonymous)
+                // 走到这里说明本地曾存有凭证(用户登录过)但现已失效 → 返回 Expired 供前端弹窗;
+                // 从未登录(无凭证)已在上方 load_access_token() 为 None 时提前返回 Anonymous, 前端不弹窗。
+                Ok(AuthState::Expired)
             }
         }
     }
@@ -856,8 +863,10 @@ impl AuthService for OAuthClient {
             .data
             .ok_or_else(|| AppError::Internal("获取用户信息失败".into()))?;
 
-        // 手机号登录仅签发短期 access_token，无 refresh_token —— 过期后需重新走滑块→发码→登录
-        OAuthClient::store_tokens(&access_token, "", vo.expires_in)?;
+        // 手机号登录也拿到 refresh_token：后端按 jc-shell 客户端 30 天滚动续期，
+        // 30 天不操作仍可静默刷新，不再 2 小时后掉登录。
+        let refresh_token = vo.refresh_token.as_deref().unwrap_or("");
+        OAuthClient::store_tokens(&access_token, refresh_token, vo.expires_in)?;
         self.cache_access_token(&access_token).await;
 
         Ok(AuthState::Authenticated { user })
@@ -1169,7 +1178,7 @@ fn sha256_base64url(input: &str) -> String {
 }
 
 #[derive(Debug, Deserialize)]
-struct ApiData<T> {
+pub(crate) struct ApiData<T> {
     pub code: i32,
     pub message: Option<String>,
     pub data: Option<T>,
@@ -1217,6 +1226,7 @@ struct PhoneLoginVO {
     nickname: Option<String>,
     avatar: Option<String>,
     access_token: Option<String>,
+    refresh_token: Option<String>,
     expires_in: u64,
     token_type: Option<String>,
     new_user: Option<bool>,

@@ -26,6 +26,10 @@ pub mod auth;
 pub mod update;
 pub mod agent_guard;
 pub mod telemetry;
+pub mod lan_transfer;
+pub mod local_media;
+pub mod lan_outbox;
+pub mod lan_autostart;
 
 pub use ssh::*;
 pub use ai::*;

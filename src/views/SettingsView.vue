@@ -72,6 +72,8 @@ onMounted(async () => {
   // 参与合并, 一旦云端为空就把空文档推上去, 造成本机会话列表被"同步没"的假象。
   await auth.load()
   if (isTauriEnv()) {
+    // 与主窗口/终端窗口保持一致：登录态变化后切换会话列表归属域（账号优先，未登录读本地缓存）
+    hostStore.bindAccountScope()
     if (!hostStore.loaded) await hostStore.load()
     // 独立设置窗口作为 follower：不跑同步引擎，只把本窗口的配置变更/裁决转发给主窗口(leader)
     void sync.init('follower')

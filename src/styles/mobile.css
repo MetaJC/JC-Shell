@@ -7,10 +7,10 @@
  *     与 PC 端样式完全隔离（根类由 main.ts 依据 isMobileWebview() 注入）。
  *  2. 只调整「布局 / 尺寸 / 可见性」，不改任何业务逻辑，因此不产生分叉代码。
  *  3. 移动端信息架构（与桌面三栏完全不同）：
- *     - 底部导航 5 项：会话 / 终端 / 仪表盘 / SFTP / 我的（组件见 layout/MobileTabBar.vue）；
- *     - 终端页不再挂载三块停靠面板（会话 / 设备信息 / 文件系统改由底部导航的独立页面承载）；
+ *     - 底部导航 5 项：会话 / 终端 / 互传 / SFTP / 我的（组件见 layout/MobileTabBar.vue）；
+ *     - 终端页不再挂载三块停靠面板（会话 / 设备信息 / 文件系统改由独立页面承载，仪表盘由终端快捷操作进入）；
  *     - 设置面板：左侧竖排菜单 → 顶部横向可滚动 Tab；
- *     - 终端悬浮按钮：只留「AI Agent / 精简模式」（全屏、重连为桌面专属，由 CAP 能力开关去掉）。
+ *     - 终端悬浮按钮：AI Agent / 清屏 / 仪表盘 / 快捷设置（全屏、重连为桌面专属，由 CAP 能力开关去掉）。
  */
 
 /* ========== 0. 安全区 ==========
@@ -31,6 +31,25 @@ html.jc-platform-mobile {
   /* 底部：手势横线 / 虚拟导航条。同理兜底 14px，
      否则底部导航栏会贴死在屏幕最底边、被手势横线压住 */
   --jc-mobile-bottom-inset: max(env(safe-area-inset-bottom, 0px), 14px);
+}
+/* 传统安卓三键导航栏：edge-to-edge WebView 铺满整屏，env(safe-area-inset-bottom) 恒为 0，
+   14px 兜底不足以避开约 48dp 的虚拟按键。由原生 WindowInsets 读到实际高度后
+   （main.ts 注入 jc-has-system-navbar / --jc-system-navbar-bottom）统一覆盖，
+   底部导航、聊天输入区等所有使用本变量的位置同步抬高。全面屏手势设备不命中此规则。 */
+html.jc-platform-mobile.jc-has-system-navbar {
+  --jc-mobile-bottom-inset: var(--jc-system-navbar-bottom, 48px);
+}
+html.jc-platform-mobile .jc-mobile-notification-warning {
+  top: calc(var(--jc-mobile-top-inset) + 12px) !important;
+  right: 12px !important;
+  left: 12px !important;
+  bottom: auto !important;
+  width: auto !important;
+  max-width: none !important;
+  z-index: 10000 !important;
+}
+html.jc-platform-mobile .jc-mobile-notification-warning .el-notification__content {
+  overflow-wrap: anywhere;
 }
 html.jc-platform-mobile .layout-root {
   padding-top: var(--jc-mobile-top-inset);
@@ -249,6 +268,23 @@ html.jc-platform-mobile .m-tabbar__item {
 }
 html.jc-platform-mobile .m-tabbar__item:active { background: var(--jc-bg-hover); }
 html.jc-platform-mobile .m-tabbar__item.is-active { color: var(--jc-accent); }
+/* 互传未读角标：仅移动端生效，PC 端 Dock 在组件 scoped 样式里 */
+html.jc-platform-mobile .m-tabbar__item { position: relative; }
+html.jc-platform-mobile .m-tabbar__badge {
+  position: absolute;
+  top: 3px;
+  right: 18%;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: #e5484d;
+  color: #fff;
+  font-size: 10px;
+  line-height: 16px;
+  text-align: center;
+  box-sizing: border-box;
+}
 html.jc-platform-mobile .m-tabbar__icon { pointer-events: none; }
 html.jc-platform-mobile .m-tabbar__label {
   font-size: 11px;
@@ -1023,12 +1059,12 @@ html.jc-platform-mobile .m-subpage {
   padding-top: var(--jc-mobile-top-inset);
 }
 /* 进出场：进入从右滑入（0 ← 100%），返回向右滑出（100%） */
-.m-subpage-enter-active,
-.m-subpage-leave-active {
+html.jc-platform-mobile .m-subpage-enter-active,
+html.jc-platform-mobile .m-subpage-leave-active {
   transition: transform .26s cubic-bezier(.4, 0, .2, 1);
 }
-.m-subpage-enter-from,
-.m-subpage-leave-to {
+html.jc-platform-mobile .m-subpage-enter-from,
+html.jc-platform-mobile .m-subpage-leave-to {
   transform: translateX(100%);
 }
 /* 顶部返回条：返回箭头 + 居中标题 + 右侧占位（保证标题真正居中） */
@@ -1357,7 +1393,9 @@ html.jc-platform-mobile .el-message {
 html.jc-platform-mobile .el-message .el-message__content {
   font-size: 15px;
   font-weight: 600;
-  color: var(--jc-text);
+  /* 偏绿的青草青绿色，避免看起来偏蓝；深色投影保证浅色/深色壁纸上都清晰 */
+  color: #35d99a;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, .9), 0 0 10px rgba(0, 0, 0, .65);
 }
 
 /* ========== 19. 移动端仪表盘与 SFTP 细节 ========== */
@@ -1967,3 +2005,540 @@ html.jc-platform-mobile .cap-fade-enter-active,
 html.jc-platform-mobile .cap-fade-leave-active { transition: opacity 0.18s; }
 html.jc-platform-mobile .cap-fade-enter-from,
 html.jc-platform-mobile .cap-fade-leave-to { opacity: 0; }
+
+/* ========== N. 本地互传页（移动端独立布局 · 微信手机端风格） ==========
+   桌面端为左右分栏（设备列表常驻左侧 + 可拖拽分隔条），移动端改为
+   「顶部横滑设备条 → 消息区占满 → 底部输入区」的单列纵向布局：
+    - 设备列表从左侧竖排改为顶部横向可滑动卡片，点选切换会话；
+    - 隐藏鼠标拖拽分隔条（触摸端无意义），消息区自动吃满剩余高度；
+    - 工具栏/按钮放大到 44px 触摸热区，字号放大便于手机阅读。
+   所有规则一律以 html.jc-platform-mobile 开头，桌面端永不命中。 */
+
+/* 根容器：铺满移动端页面区 */
+html.jc-platform-mobile .wx {
+  height: 100%;
+  width: 100%;
+}
+
+/* 顶部本机状态条：压缩高度，隐藏副标题与 IP 行，按钮触摸区放大 */
+html.jc-platform-mobile .wx-topbar {
+  height: 48px;
+  gap: 8px;
+  padding: 0 12px;
+}
+html.jc-platform-mobile .wx-brand-sub,
+html.jc-platform-mobile .wx-self-meta { display: none; }
+html.jc-platform-mobile .wx-topbar .el-button {
+  min-width: 40px;
+  min-height: 40px;
+}
+
+/* 主体：左右分栏 → 上下单列 */
+html.jc-platform-mobile .wx-body { flex-direction: column; }
+
+/* 设备列表：左侧竖排 → 顶部横向滑动卡片 */
+html.jc-platform-mobile .wx-sidebar {
+  width: 100%;
+  height: auto;
+  flex-shrink: 0;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-right: 0;
+  border-bottom: 1px solid var(--jc-border);
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+}
+html.jc-platform-mobile .wx-sidebar::-webkit-scrollbar { display: none; }
+html.jc-platform-mobile .wx-sidebar-title { display: none; }
+html.jc-platform-mobile .wx-sidebar-empty {
+  padding: 6px 0;
+  text-align: left;
+  white-space: nowrap;
+}
+html.jc-platform-mobile .wx-sidebar-empty br { display: none; }
+html.jc-platform-mobile .wx-contact {
+  flex: 0 0 auto;
+  width: auto;
+  min-width: 128px;
+  max-width: 168px;
+  padding: 8px 10px;
+  border: 1px solid var(--jc-border);
+  border-radius: 10px;
+  gap: 8px;
+}
+html.jc-platform-mobile .wx-contact.is-active { border-color: var(--jc-accent); }
+html.jc-platform-mobile .wx-avatar { width: 30px; height: 30px; }
+html.jc-platform-mobile .wx-contact-name { font-size: 13px; }
+html.jc-platform-mobile .wx-contact-meta { font-size: 10px; }
+html.jc-platform-mobile .wx-online-dot { width: 6px; height: 6px; }
+
+/* 会话标题栏：高度与按钮触摸区放大 */
+html.jc-platform-mobile .wx-chat-header { height: 48px; }
+html.jc-platform-mobile .wx-chat-title { font-size: 15px; }
+html.jc-platform-mobile .wx-header-btn { width: 40px; height: 40px; }
+
+/* 消息区：吃满剩余高度（覆盖组件内联的 flex: 0 0 Npx），气泡适配窄屏 */
+html.jc-platform-mobile .wx-messages {
+  flex: 1 1 auto !important;
+  min-height: 0;
+  padding: 12px;
+}
+html.jc-platform-mobile .wx-msg { max-width: 88%; }
+html.jc-platform-mobile .wx-text { font-size: 15px; }
+
+/* 触摸端不需要拖拽分隔条 */
+html.jc-platform-mobile .wx-resizer { display: none; }
+
+/* 输入区：固定底部，随内容伸缩的是消息区；文本域字号放大。
+   底部预留 = 工具栏 56px + 系统手势条安全区，避免被手机底部小横条遮挡。 */
+html.jc-platform-mobile .wx-composer {
+  flex: 0 0 auto;
+  min-height: 0;
+  --wx-bottom-bar: calc(66px + var(--jc-mobile-bottom-inset));
+  padding-bottom: var(--wx-bottom-bar);
+}
+html.jc-platform-mobile .wx-input-area {
+  min-height: 64px;
+  padding-bottom: 4px;
+}
+html.jc-platform-mobile .wx-input-area .el-textarea__inner {
+  font-size: 15px !important;
+  padding: 12px 14px !important;
+}
+
+/* 待发送预览：窄屏两列自适应 */
+html.jc-platform-mobile .wx-pending { margin: 8px 12px 4px; }
+html.jc-platform-mobile .wx-pending-item {
+  max-width: 100%;
+  min-width: 0;
+  flex: 1 1 45%;
+}
+
+/* 底部工具栏：底部留出「固定 14px + 系统手势区」的下边距，避免按钮贴底被遮挡。
+   Android WebView 的 env(safe-area-inset-bottom) 常为 0，故用固定值兜底。 */
+html.jc-platform-mobile .wx-toolbar {
+  height: auto;
+  min-height: 62px;
+  padding: 8px 10px var(--jc-mobile-bottom-inset);
+  align-items: center;
+}
+html.jc-platform-mobile .wx-tool-btn {
+  width: 44px;
+  height: 44px;
+  font-size: 20px;
+}
+/* 触摸端彻底移除按钮的「选中/按压/聚焦」视觉残留：按钮只保留默认外观，
+   点击后不出现高亮、描边、底色或 tap 闪烁。桌面端（无 jc-platform-mobile 前缀）不受影响。 */
+html.jc-platform-mobile .wx-toolbar button {
+  -webkit-tap-highlight-color: transparent !important;
+  -webkit-appearance: none;
+  appearance: none;
+  outline: none !important;
+  -webkit-user-select: none;
+  user-select: none;
+}
+html.jc-platform-mobile .wx-tool-btn,
+html.jc-platform-mobile .wx-tool-btn:hover,
+html.jc-platform-mobile .wx-tool-btn:focus,
+html.jc-platform-mobile .wx-tool-btn:focus-visible,
+html.jc-platform-mobile .wx-tool-btn:active {
+  background: transparent !important;
+  color: var(--jc-text-muted) !important;
+  box-shadow: none !important;
+  outline: none !important;
+}
+html.jc-platform-mobile .wx-send-btn:focus,
+html.jc-platform-mobile .wx-send-btn:focus-visible,
+html.jc-platform-mobile .wx-send-btn:active {
+  box-shadow: none !important;
+  outline: none !important;
+}
+html.jc-platform-mobile .wx-send-btn {
+  height: 44px;
+  padding: 0 18px;
+  font-size: 15px;
+  border-radius: 10px;
+}
+
+/* ========== 24. 互传文件消息：大类型图标 / 视频封面 / 应用内预览浮层 ==========
+   只在这里放移动端差异，桌面端仍用组件 scoped 样式，二者完全隔离。 */
+/* 普通文件 / 视频：按钮固定在气泡底部右侧，文字独占整行不被挤窄。 */
+html.jc-platform-mobile .wx-file:not(.wx-file--image):not(.wx-video),
+html.jc-platform-mobile .wx-video {
+  position: relative;
+}
+html.jc-platform-mobile .wx-file:not(.wx-file--image):not(.wx-video) {
+  display: grid;
+  grid-template-columns: 46px minmax(0, 1fr);
+  align-items: center;
+  width: min(280px, 100%);
+  column-gap: 12px;
+}
+html.jc-platform-mobile .wx-file:not(.wx-file--image):not(.wx-video) .wx-file-icon {
+  width: 46px !important;
+  height: 52px !important;
+  grid-column: 1;
+  grid-row: 1;
+  align-self: center;
+}
+html.jc-platform-mobile .wx-file:not(.wx-file--image):not(.wx-video) .wx-file-info {
+  grid-column: 2;
+  grid-row: 1;
+  min-width: 0;
+}
+html.jc-platform-mobile .wx-file:not(.wx-file--image):not(.wx-video) .wx-file-name,
+html.jc-platform-mobile .wx-video .wx-file-name { margin: 0 0 2px; }
+html.jc-platform-mobile .wx-file:not(.wx-file--image):not(.wx-video) .wx-file-meta-row,
+html.jc-platform-mobile .wx-video .wx-file-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  min-width: 0;
+  width: 100%;
+  gap: 6px;
+}
+html.jc-platform-mobile .wx-file:not(.wx-file--image):not(.wx-video) .wx-file-meta,
+html.jc-platform-mobile .wx-video .wx-file-meta { margin: 0; }
+html.jc-platform-mobile .wx-file:not(.wx-file--image):not(.wx-video) .wx-file-info > .el-progress { margin-top: 6px; }
+/* 视频接收只保留封面上的进度条，隐藏信息区第二条 */
+html.jc-platform-mobile .wx-video .wx-file-info > .el-progress { display: none; }
+html.jc-platform-mobile .wx-file:not(.wx-file--image):not(.wx-video) .wx-file-actions,
+html.jc-platform-mobile .wx-video .wx-file-actions {
+  position: static;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  flex: 0 0 auto;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+}
+html.jc-platform-mobile .wx-icon-btn { width: 32px; height: 32px; }
+/* 视频消息：封面 → 文件名/元信息 → 底部右侧按钮 */
+html.jc-platform-mobile .wx-video {
+  display: block;
+  width: min(280px, 100%);
+}
+html.jc-platform-mobile .wx-video .wx-video-cover {
+  width: 100%;
+  height: 158px;
+}
+html.jc-platform-mobile .wx-video .wx-file-info { margin-top: 4px; min-width: 0; }
+html.jc-platform-mobile .wx-video-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 2;
+}
+html.jc-platform-mobile .wx-video-progress .el-progress-bar__outer { border-radius: 0; }
+html.jc-platform-mobile .wx-video-lightbox,
+html.jc-platform-mobile .wx-doc-lightbox { padding-top: var(--jc-mobile-top-inset); }
+html.jc-platform-mobile .wx-video-head,
+html.jc-platform-mobile .wx-doc-head {
+  height: 48px;
+  padding: 0 6px;
+}
+html.jc-platform-mobile .wx-video-back,
+html.jc-platform-mobile .wx-video-close { width: 40px; height: 40px; }
+html.jc-platform-mobile .wx-video-title { font-size: 15px; }
+html.jc-platform-mobile .wx-video-actions {
+  gap: 10px;
+  padding: 12px 12px calc(12px + var(--jc-mobile-bottom-inset));
+}
+html.jc-platform-mobile .wx-video-actions button { flex: 1 1 0; justify-content: center; min-height: 44px; font-size: 14px; }
+html.jc-platform-mobile .wx-doc-body { padding: 12px; padding-bottom: calc(12px + var(--jc-mobile-bottom-inset)); }
+html.jc-platform-mobile .wx-doc-html,
+html.jc-platform-mobile .wx-doc-text,
+html.jc-platform-mobile .wx-doc-rich { padding: 12px; }
+html.jc-platform-mobile .wx-doc-pdf-page { box-shadow: 0 2px 10px #0004; }
+html.jc-platform-mobile .wx-appsheet { padding-bottom: calc(16px + var(--jc-mobile-bottom-inset)); }
+html.jc-platform-mobile .wx-app-item { min-height: 84px; }
+/* 输入框自绘菜单在触摸端放大命中区域 */
+html.jc-platform-mobile .jc-input-ctx { min-width: 150px; padding: 6px; }
+html.jc-platform-mobile .jc-input-ctx button { min-height: 44px; font-size: 15px; }
+/* 勾选标记与右侧三个操作按钮重叠，移动端由高亮样式表达选中即可 */
+html.jc-platform-mobile .wx-mtop-dev .el-dropdown-menu__item.is-selected::after { display: none; }
+html.jc-platform-mobile .wx-ctx-menu { width: min(320px, calc(100vw - 16px)); grid-template-columns: repeat(3, 1fr); }
+html.jc-platform-mobile .wx-ctx-menu button { min-height: 72px; font-size: 13px; }
+
+/* ========== 22. 冷启动动画 ==========
+   只覆盖移动端，挡住 WebView 已可见但互传内核仍在首次初始化的空窗。
+   设计：深色品牌底 + 光晕呼吸 + 双环缓旋 + Logo 弹性入场 + 阶段文案；
+   内核就绪（lan.ready）且最短展示时间到达后整体淡出微放大，过渡进主界面；
+   内核异常时 8 秒兜底淡出，绝不把用户锁在启动页。 */
+html.jc-platform-mobile .jc-splash {
+  position: fixed;
+  inset: 0;
+  z-index: 10000;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 36px;
+  background:
+    radial-gradient(120% 80% at 50% -10%, #14304a 0%, rgba(20, 48, 74, 0) 60%),
+    linear-gradient(180deg, #0b1622 0%, #0e1c2a 55%, #0a141f 100%);
+  transition: opacity .45s ease, transform .45s ease;
+}
+html.jc-platform-mobile .jc-splash.is-leaving {
+  opacity: 0;
+  transform: scale(1.04);
+  pointer-events: none;
+}
+/* 圆环舞台：光晕/双环/Logo 全部以它为中心，Logo 恒在圆环几何中心 */
+html.jc-platform-mobile .jc-splash__stage {
+  position: relative;
+  width: 252px;
+  height: 252px;
+  flex-shrink: 0;
+}
+html.jc-platform-mobile .jc-splash__glow {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 360px;
+  height: 360px;
+  margin: -180px 0 0 -180px;
+  border-radius: 50%;
+  background: radial-gradient(circle, rgba(53, 217, 154, .26) 0%, rgba(34, 211, 184, .10) 45%, rgba(34, 211, 184, 0) 70%);
+  animation: jc-splash-breathe 2.6s ease-in-out infinite;
+}
+html.jc-platform-mobile .jc-splash__ring {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  border-radius: 50%;
+  border: 1px solid rgba(53, 217, 154, .26);
+}
+html.jc-platform-mobile .jc-splash__ring--a {
+  width: 196px;
+  height: 196px;
+  margin: -98px 0 0 -98px;
+  border-top-color: rgba(53, 217, 154, .85);
+  animation: jc-splash-spin 3.4s linear infinite;
+}
+html.jc-platform-mobile .jc-splash__ring--b {
+  width: 252px;
+  height: 252px;
+  margin: -126px 0 0 -126px;
+  border-color: rgba(34, 211, 184, .14);
+  border-bottom-color: rgba(34, 211, 184, .55);
+  animation: jc-splash-spin-rev 5.2s linear infinite;
+}
+html.jc-platform-mobile .jc-splash__brand {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+html.jc-platform-mobile .jc-splash__logo-wrap {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 96px;
+  height: 96px;
+  margin: -48px 0 0 -48px;
+  border-radius: 26px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(160deg, rgba(255, 255, 255, .10), rgba(255, 255, 255, .03));
+  border: 1px solid rgba(255, 255, 255, .10);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, .45), 0 0 0 6px rgba(53, 217, 154, .06);
+  animation: jc-splash-pop .62s cubic-bezier(.22, 1.4, .36, 1) both;
+}
+html.jc-platform-mobile .jc-splash__logo {
+  width: 62px;
+  height: 62px;
+  object-fit: contain;
+}
+html.jc-platform-mobile .jc-splash__title {
+  margin-top: 8px;
+  font-size: 26px;
+  font-weight: 800;
+  letter-spacing: 2px;
+  color: #f2f7f5;
+  animation: jc-splash-rise .5s .12s ease-out both;
+}
+html.jc-platform-mobile .jc-splash__tagline {
+  font-size: 12px;
+  letter-spacing: 5px;
+  text-indent: 5px; /* 抵消末字字距，保证视觉居中 */
+  color: rgba(190, 236, 234, .62);
+  animation: jc-splash-rise .5s .24s ease-out both;
+}
+html.jc-platform-mobile .jc-splash__status {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(52px + env(safe-area-inset-bottom, 0px));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  animation: jc-splash-rise .5s .34s ease-out both;
+}
+html.jc-platform-mobile .jc-splash__dots {
+  display: inline-flex;
+  gap: 5px;
+}
+html.jc-platform-mobile .jc-splash__dots i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #35d99a;
+  animation: jc-splash-dot 1.2s ease-in-out infinite;
+}
+html.jc-platform-mobile .jc-splash__dots i:nth-child(2) { animation-delay: .18s; background: #22d3b8; }
+html.jc-platform-mobile .jc-splash__dots i:nth-child(3) { animation-delay: .36s; background: #beecea; }
+html.jc-platform-mobile .jc-splash__hint {
+  font-size: 13px;
+  color: rgba(233, 244, 240, .72);
+}
+@keyframes jc-splash-breathe {
+  0%, 100% { transform: scale(.92); opacity: .75; }
+  50% { transform: scale(1.08); opacity: 1; }
+}
+@keyframes jc-splash-spin { to { transform: rotate(360deg); } }
+@keyframes jc-splash-spin-rev { to { transform: rotate(-360deg); } }
+@keyframes jc-splash-pop {
+  0% { transform: scale(.6); opacity: 0; }
+  100% { transform: scale(1); opacity: 1; }
+}
+@keyframes jc-splash-rise {
+  0% { transform: translateY(14px); opacity: 0; }
+  100% { transform: translateY(0); opacity: 1; }
+}
+@keyframes jc-splash-dot {
+  0%, 100% { transform: translateY(0); opacity: .45; }
+  50% { transform: translateY(-5px); opacity: 1; }
+}
+
+/* ===== 25. 扫码登录电脑（手机相机扫码） ===== */
+html.jc-platform-mobile .m-profile__qr {
+  flex-shrink: 0;
+  width: 34px; height: 34px;
+  display: flex; align-items: center; justify-content: center;
+  border: 1px solid var(--jc-border);
+  border-radius: 9px;
+  background: transparent;
+  color: var(--jc-accent);
+  cursor: pointer;
+}
+html.jc-platform-mobile .m-profile__qr:active { background: transparent; opacity: .7; }
+
+/* windowed 扫码：插件让 WebView 透明、相机画面显示在页面底层；此处只保留取景框与按钮 */
+html.jc-platform-mobile.jc-qrscan-active,
+html.jc-platform-mobile.jc-qrscan-active body,
+html.jc-platform-mobile.jc-qrscan-active #app {
+  background: transparent !important;
+}
+html.jc-platform-mobile .m-qrscan {
+  position: fixed; inset: 0; z-index: 1500;
+  display: flex; flex-direction: column;
+  color: #fff;
+}
+/* 申请权限/失败态没有相机画面可透出，整块底板不透明，避免看起来像卡死 */
+html.jc-platform-mobile .m-qrscan--blocked { background: #0b0f18; }
+/* 状态栏区域的黑底：.m-qrscan 本身必须保持透明（取景洞要透出相机画面），
+   所以用一条独立的伪元素把顶部补齐，避免标题被状态栏压住、也避免页面内容透出来 */
+html.jc-platform-mobile .m-qrscan::before {
+  content: '';
+  flex-shrink: 0;
+  height: var(--jc-mobile-top-inset, 54px);
+  background: #0b0f18;
+}
+html.jc-platform-mobile .m-qrscan__top {
+  flex-shrink: 0; height: 56px;
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 0 10px;
+  background: #0b0f18;
+}
+html.jc-platform-mobile .m-qrscan__back {
+  width: 40px; height: 40px; border: none; background: transparent;
+  color: #fff; font-size: 30px; line-height: 1; cursor: pointer;
+}
+html.jc-platform-mobile .m-qrscan__title { font-size: 16px; font-weight: 600; }
+html.jc-platform-mobile .m-qrscan__top-space { width: 40px; }
+/*
+ * 取景区：四块实心黑面板围出一个「取景洞」。
+ * windowed 模式下相机画面在 WebView 之下，只有洞口透明才能露出画面；
+ * 面板必须不透明，否则页面自身内容会从洞口透出来（表现为「扫描框贴在菜单列表上」）。
+ */
+html.jc-platform-mobile .m-qrscan__stage {
+  flex: 1; min-height: 0;
+  display: flex; flex-direction: column;
+}
+html.jc-platform-mobile .m-qrscan__pane { background: #000; }
+html.jc-platform-mobile .m-qrscan__pane--top { flex: 1; min-height: 0; }
+html.jc-platform-mobile .m-qrscan__mid {
+  flex-shrink: 0;
+  height: min(70vw, 280px);
+  display: flex;
+}
+html.jc-platform-mobile .m-qrscan__pane--side { flex: 1; min-width: 0; }
+html.jc-platform-mobile .m-qrscan__hole {
+  position: relative;
+  width: min(70vw, 280px);
+  flex-shrink: 0;
+  background: transparent;
+}
+html.jc-platform-mobile .m-qrscan--blocked .m-qrscan__hole { background: #0b0f18; }
+html.jc-platform-mobile .m-qrscan__pane--bottom {
+  flex: 1; min-height: 0;
+  display: flex; align-items: flex-start; justify-content: center;
+  padding: 22px 16px 0;
+}
+html.jc-platform-mobile .m-qrscan__frame {
+  position: absolute; inset: 0;
+  border-radius: 12px;
+  overflow: hidden;
+}
+html.jc-platform-mobile .m-qrscan__corner {
+  position: absolute; width: 26px; height: 26px;
+  border: 3px solid #4ade80;
+}
+html.jc-platform-mobile .m-qrscan__corner.tl { top: 0; left: 0; border-right: none; border-bottom: none; border-radius: 8px 0 0 0; }
+html.jc-platform-mobile .m-qrscan__corner.tr { top: 0; right: 0; border-left: none; border-bottom: none; border-radius: 0 8px 0 0; }
+html.jc-platform-mobile .m-qrscan__corner.bl { bottom: 0; left: 0; border-right: none; border-top: none; border-radius: 0 0 0 8px; }
+html.jc-platform-mobile .m-qrscan__corner.br { bottom: 0; right: 0; border-left: none; border-top: none; border-radius: 0 0 8px 0; }
+html.jc-platform-mobile .m-qrscan__laser {
+  position: absolute; left: 8%; right: 8%; height: 2px;
+  background: linear-gradient(90deg, transparent, #4ade80, transparent);
+  box-shadow: 0 0 12px #4ade80;
+  animation: m-qrscan-laser 2.4s ease-in-out infinite;
+}
+@keyframes m-qrscan-laser {
+  0%, 100% { top: 10%; opacity: .3; }
+  50% { top: 88%; opacity: 1; }
+}
+html.jc-platform-mobile .m-qrscan__ok {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, .35); color: #4ade80; font-size: 62px; font-weight: 700;
+}
+html.jc-platform-mobile .m-qrscan__tip {
+  margin: 0; padding: 8px 16px; border-radius: 16px;
+  background: rgba(255, 255, 255, .08);
+  font-size: 13px; color: rgba(255, 255, 255, .88);
+  text-align: center; max-width: 86%;
+}
+html.jc-platform-mobile .m-qrscan__bottom {
+  flex-shrink: 0; padding: 16px 24px calc(24px + env(safe-area-inset-bottom));
+  background: #0b0f18;
+  display: flex; gap: 10px;
+}
+html.jc-platform-mobile .m-qrscan__btn {
+  flex: 1; min-width: 0; height: 42px; border: none; border-radius: 21px;
+  background: var(--jc-accent, #3b82f6); color: #fff; font-size: 15px; cursor: pointer;
+}
+html.jc-platform-mobile .m-qrscan__btn--ghost {
+  background: rgba(255, 255, 255, .14);
+  color: rgba(255, 255, 255, .9);
+}

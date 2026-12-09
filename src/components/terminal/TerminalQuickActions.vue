@@ -15,7 +15,7 @@
 -->
 
 <template>
-  <!-- 终端右下角悬浮快捷操作：AI Agent / 精简模式 / 全屏（F11）/ 重连（断连时按 R） -->
+  <!-- 终端右下角悬浮快捷操作：AI Agent / 清屏或精简模式 / 仪表盘（移动端） / 快捷设置 / 全屏 / 重连 -->
   <div class="term-quick-actions">
     <!-- 启动引导提示：指向 AI Agent 按钮；浮层独立于半透明按钮组，保持完全不透明 -->
     <div v-if="showAgentTip && !settingsOpen" class="qa-tip" @click="hideAgentTip">
@@ -134,6 +134,16 @@
           <path d="m5 18 2-2" />
         </svg>
       </button>
+      <!-- 仪表盘：从底部导航移到终端页，图标沿用 Odometer；系统返回键回到终端 -->
+      <button
+        v-if="isMobile"
+        class="qa-btn"
+        title="设备仪表盘"
+        aria-label="设备仪表盘"
+        @click="emit('open-dashboard')"
+      >
+        <el-icon><Odometer /></el-icon>
+      </button>
       <!-- 快捷设置（字号 / 颜色）：移动端专属，桌面用设置页调整 -->
       <button
         v-if="canQuickSettings"
@@ -174,11 +184,11 @@
  * 作者：JC
  * 精简模式（隐藏标题栏/停靠面板/Tab 标签）、全屏（F11）、断连重连（R）。
  * 由 TerminalWorkspace 挂载，动作通过 emit 交给工作区处理。
- * 移动端：仅保留「AI Agent / 精简模式」两个按钮 —— 全屏与重连属桌面窗口操作，
- * 且移动端屏幕窄，按钮过多会遮挡终端内容。
+ * 移动端：AI Agent / 清屏 / 仪表盘 / 快捷设置 —— 全屏与重连属桌面窗口操作；
+ * 按钮数量受控，避免遮挡终端内容。
  */
 import { ref, onMounted, onBeforeUnmount, watch } from 'vue'
-import { Fold, Expand, FullScreen, RefreshRight, MagicStick, Setting } from '@element-plus/icons-vue'
+import { Fold, Expand, FullScreen, RefreshRight, MagicStick, Odometer, Setting } from '@element-plus/icons-vue'
 import { CAP, isMobileWebview } from '@/utils/platform'
 import { useAppStore } from '@/stores/app'
 import { useSettingsStore } from '@/stores/settings'
@@ -202,6 +212,8 @@ const emit = defineEmits<{
   (e: 'reconnect'): void
   /** 清屏（移动端扫把按钮）：清空当前终端显示内容 */
   (e: 'clear'): void
+  /** 打开设备仪表盘（移动端：替代原底部导航入口） */
+  (e: 'open-dashboard'): void
 }>()
 
 // 能力开关：平台在启动时即固定（dev 覆盖需刷新页面），故只在 setup 求值一次

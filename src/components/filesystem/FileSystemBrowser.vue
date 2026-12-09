@@ -209,7 +209,7 @@
             :draggable="canDrag"
             :style="{ paddingTop: 4 * itemZoom + 'px', paddingBottom: 4 * itemZoom + 'px', fontSize: baseTextSize * itemZoom + 'px' }"
             @click="onColumnClick(ci, item, $event)"
-            @dblclick="openItem(item)"
+            @dblclick="onColumnDoubleClick(item)"
             @contextmenu.prevent.stop="onItemContextMenu(item, $event)"
             @dragstart="onRowDragStart(item, $event)"
             @dragend="resetRemoteFileDrag"
@@ -1252,6 +1252,7 @@ async function goUp() {
 /** 统一导航入口：加载当前目录并按需同步到终端 */
 async function doNavigate() {
   await ensurePathLoaded(pathStack.value)
+  fingerprintCurrentDir()
   if (!suppressSync) syncToTerminal(currentPath.value)
 }
 
@@ -1262,6 +1263,7 @@ async function navigateToPath(absPath: string) {
   else pathStack.value = splitPathSsh(absPath)
   selectedPaths.value = new Set()
   await ensurePathLoaded(pathStack.value)
+  fingerprintCurrentDir()
 }
 
 function selectItem(item: FileNode) {
@@ -1684,16 +1686,21 @@ function fingerprintCurrentDir() {
   lastFingerprint = computeFingerprint()
 }
 
-function startAutoRefresh() {
+function resetAutoRefreshTimer() {
   stopAutoRefresh()
   if (!props.connected || !props.sessionId) return
-  fingerprintCurrentDir()
   autoRefreshTimer = setInterval(async () => {
     // 窗口拖拽中跳过：整表重渲染会阻塞窗口移动，造成掉帧
     if (isUiFrozen()) return
     if (!props.connected || !props.sessionId || loading.value) return
     await doAutoRefresh()
   }, AUTO_REFRESH_MS)
+}
+
+function startAutoRefresh() {
+  if (!props.connected || !props.sessionId) return
+  fingerprintCurrentDir()
+  resetAutoRefreshTimer()
 }
 
 function stopAutoRefresh() {
@@ -1774,30 +1781,53 @@ async function openInEditor(item: FileNode) {
   if (err) handleApiError(err, 'components/FileSystemBrowser.openInEditor', { prefix: '打开失败' })
 }
 
-/** 下载：SSH → 下载到所选文件夹（带进度/可取消）；本地会话 → 复制到所选文件夹 */
+/** 下载：桌面选择任意本地文件夹；Android 选择系统文件选择器中的任意可写入位置。 */
 async function menuDownload(item: FileNode) {
-  const dir = await invoke<string | null>('pick_folder_path', { title: `下载 "${item.name}" 到…` }).catch(() => null)
-  if (!dir) return
-  const sep = dir.includes('\\') ? '\\' : '/'
-  const localPath = dir.replace(/[\\/]+$/, '') + sep + item.name
+  type SaveTarget = { kind: 'local'; path: string } | { kind: 'android'; uri: string }
+  let tempPath = ''
+  let targetUri = ''
+  let localPath = ''
+  let destinationLabel = ''
+  if (isMobile) {
+    const target = await invoke<SaveTarget | null>('lan_pick_save_path', { defaultName: item.name }).catch(() => null)
+    if (!target || target.kind !== 'android') return
+    tempPath = await invoke<string>('lan_create_temp_download', { name: item.name })
+    targetUri = target.uri
+    localPath = tempPath
+    destinationLabel = '所选位置'
+  } else {
+    const dir = await invoke<string | null>('pick_folder_path', { title: `下载 "${item.name}" 到…` }).catch(() => null)
+    if (!dir) return
+    const sep = dir.includes('\\') ? '\\' : '/'
+    localPath = dir.replace(/[\\/]+$/, '') + sep + item.name
+    destinationLabel = localPath
+  }
   const transferId = 'tf-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6)
   const store = useTransferStore()
-  store.begin({ id: transferId, name: item.name, direction: 'download', ownerSessionId: props.sessionId, dstPath: localPath })
+  store.begin({ id: transferId, name: item.name, direction: 'download', ownerSessionId: props.sessionId, dstPath: targetUri || localPath })
   try {
     if (props.kind === 'local') {
+      const dir = localPath.replace(/[\\/][^\\/]+$/, '')
       await invoke<string>('copy_local_file', { src: item.path, dstDir: dir, transferId })
     } else {
       await invoke('download_file', {
         dto: { session_id: props.sessionId, transfer_id: transferId, local_path: localPath, remote_path: item.path }
       })
     }
-    ElMessage.success(`已下载到 ${localPath}`)
+    if (targetUri) {
+      await invoke('lan_save_to_uri', { path: localPath, uri: targetUri })
+      const task = store.items.find((entry) => entry.id === transferId)
+      if (task) { task.dstPath = targetUri; task.done = true; task.error = '' }
+    }
+    ElMessage.success(`已下载到 ${destinationLabel}`)
   } catch (e: any) {
     const msg = e?.message || String(e)
     store.markError(transferId, msg)
     if (!msg.includes('传输已取消')) {
       handleApiError(e, 'components/FileSystemBrowser.menuDownload', { prefix: '下载失败' })
     }
+  } finally {
+    if (tempPath) await invoke('lan_remove_temp_download', { path: tempPath }).catch(() => null)
   }
 }
 
@@ -2212,14 +2242,18 @@ async function onColumnClick(colIdx: number, item: FileNode, e: MouseEvent) {
   handleSelectionClick(item, e)
   // 普通单击目录才进入；带 Ctrl/Shift 时只改变选中，不导航
   if ((e.ctrlKey || e.shiftKey || e.metaKey) || item.type !== 'dir') return
+  const targetSegs = props.kind === 'local' && pathStack.value.length === 0
+    ? [item.name.endsWith(':') ? item.name : item.name.replace(/[\\/]$/, '')]
+    : [...pathStack.value.slice(0, colIdx), item.name]
+  if (targetSegs.length === pathStack.value.length && targetSegs.every((seg, i) => seg === pathStack.value[i])) return
   historyBack.value.push([...pathStack.value])
   historyForward.value.length = 0
-  if (props.kind === 'local' && pathStack.value.length === 0) {
-    pathStack.value = [item.name.endsWith(':') ? item.name : item.name.replace(/[\\/]$/, '')]
-  } else {
-    pathStack.value = [...pathStack.value.slice(0, colIdx), item.name]
-  }
+  pathStack.value = targetSegs
   doNavigate()
+}
+
+function onColumnDoubleClick(item: FileNode) {
+  if (item.type !== 'dir') void openItem(item)
 }
 
 // ===== 树形视图 =====
@@ -2736,12 +2770,12 @@ onMounted(() => {
   })
 })
 
-// 路径切换时重置指纹（防止旧目录与新目录指纹撞车）
+// 路径切换时重置指纹；目录加载完成后再由导航入口写入新指纹，避免把加载前的空列表当成基准。
 watch(() => pathStack.value.slice().join('/'), () => {
   lastFingerprint = ''
   checkBreadcrumbOverflow()
   if (autoRefreshEnabled.value && props.connected && props.sessionId) {
-    startAutoRefresh()
+    resetAutoRefreshTimer()
   }
 })
 

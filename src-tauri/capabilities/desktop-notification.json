@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "desktop-notification",
+  "description": "桌面端专属能力：系统通知（本地互传来信 Toast）。桌面端引入 tauri-plugin-notification，移动端未引入该 crate，该权限在移动端构建里是未定义的 —— 故用 platforms 限定只在桌面端生效，避免移动端 ACL 校验报未知权限。",
+  "platforms": ["windows", "macOS", "linux"],
+  "windows": ["main"],
+  "permissions": ["notification:default"]
+}

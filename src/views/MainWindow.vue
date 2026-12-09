@@ -381,9 +381,43 @@ async function pruneSshKeys(): Promise<void> {
 }
 
 onMounted(async () => {
+  // 关闭策略必须先于任何窗口显示逻辑就绪；通知冷启动时用户会立即点击标题栏关闭按钮。
+  if (isTauriEnv()) {
+    try {
+      unlistenClose = await getCurrentWindow().onCloseRequested(async (event) => {
+        const s = prefs.settings
+        if (s.minimizeToTray) {
+          event.preventDefault()
+          try {
+            await invoke<void>('hide_main_window')
+            ElMessage.info('已最小化到系统托盘，右键托盘图标可恢复窗口或退出程序')
+          } catch (e) {
+            console.error('[jc-shell] hide_main_window 失败:', e)
+            handleApiError(e, 'views/MainWindow.hide_main_window', { prefix: '最小化到托盘失败' })
+          }
+          return
+        }
+        if (s.confirmOnExit) {
+          event.preventDefault()
+          exitDialogVisible.value = true
+          return
+        }
+        await stopTelemetry()
+        try { await invoke<void>('app_exit') } catch { /* ignore */ }
+      })
+      await invoke<void>('main_close_handler_ready')
+    } catch (e) {
+      console.error('[jc-shell] 注册窗口关闭拦截失败:', e)
+    }
+  }
+
   // tauri.conf 主窗口 visible=false：等首屏渲染完一帧再显示，避免启动白屏闪烁
-  // 关键：必须使用 rAF 保证至少一帧真实内容已绘制，否则仍会闪白
-  requestAnimationFrame(() => {
+  // 后台互传模式（--lan-host）必须保持隐藏：先问 Rust 是不是后台实例再决定是否 show。
+  let hostMode = false
+  try {
+    hostMode = await invoke<boolean>('is_lan_host_mode')
+  } catch { /* 命令不可用时按普通模式处理 */ }
+  if (!hostMode) requestAnimationFrame(() => {
     requestAnimationFrame(() => {
       void (async () => {
         try {
@@ -396,7 +430,7 @@ onMounted(async () => {
     })
   })
 
-  // 更新调度放最前面：不依赖登录态，也不被后面 auth/主机加载/关闭拦截的任何异常阻断。
+  // 更新调度尽早启动：不依赖登录态，也不被后面 auth/主机加载的任何异常阻断。
   // （历史问题：调度器排在多个 await 之后，前面任一环节抛错则检查更新永远不会启动）
   console.info('[jc-shell] onMounted: 启动 update 调度器')
   updateStore.startScheduler()
@@ -449,43 +483,6 @@ onMounted(async () => {
     closePane: () => workspaceRef.value?.setSplitMode('none'),
     lock: () => { void lockNow() },
   })
-
-  // 「关闭按钮」：拦截窗口关闭请求，按设置走 最小化到托盘 / 确认退出 / 直接退出。
-  // 依赖 Rust 端 lib.rs 的 Tauri 2.x tray：托盘始终挂在系统任务栏，
-  // 开关打开时点 × → 调 hide_main_window Rust 命令（走 AppHandle.get_webview_window("main")，
-  // 不依赖前端 webview context，避免命中错的窗口）→ 托盘图标可点恢复。
-  // try/catch 包裹：注册失败不能阻断后续初始化（更新托盘监听等）。
-  if (isTauriEnv()) {
-    try {
-      unlistenClose = await getCurrentWindow().onCloseRequested(async (event) => {
-        const s = prefs.settings
-        // 1) 开启"最小化到托盘" → 拦截并通过 Rust 命令精准 hide main 窗口
-        if (s.minimizeToTray) {
-          event.preventDefault()
-          try {
-            await invoke<void>('hide_main_window')
-            ElMessage.info('已最小化到系统托盘，右键托盘图标可恢复窗口或退出程序')
-          } catch (e) {
-            // 技术细节只进日志 + 上报，用户仅看到友好提示
-            console.error('[jc-shell] hide_main_window 失败:', e)
-            handleApiError(e, 'views/MainWindow.hide_main_window', { prefix: '最小化到托盘失败' })
-          }
-          return
-        }
-        // 2) 开启"退出前确认" → 弹窗确认后真正退出 app 进程
-        if (s.confirmOnExit) {
-          event.preventDefault()
-          exitDialogVisible.value = true
-          return
-        }
-        // 3) 都不设 → 默认走 app_exit（而不是 win.destroy()，避免进程残留）
-        await stopTelemetry()
-        try { await invoke<void>('app_exit') } catch { /* ignore */ }
-      })
-    } catch (e) {
-      console.error('[jc-shell] 注册窗口关闭拦截失败（关闭行为将退回系统默认）:', e)
-    }
-  }
 
   // 监听托盘菜单「检查更新」emit 事件：调 update store 走 manual 流程（必弹窗）
   if (isTauriEnv()) {

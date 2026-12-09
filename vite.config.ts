@@ -48,5 +48,13 @@ export default defineConfig({
       ignored: ['**/src-tauri/**']
     }
   },
+  build: {
+    // 生产包不产出 sourcemap（避免把调试映射打进安装包、徒增体积）
+    sourcemap: false,
+    // 压缩混淆 JS；关闭产物体积上报，减少构建日志噪音
+    minify: 'esbuild',
+    reportCompressedSize: false,
+    chunkSizeWarningLimit: 800
+  },
   clearScreen: false
 })

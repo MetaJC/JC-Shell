@@ -23,8 +23,8 @@
 // keystore 路径/别名：JC_ANDROID_KEYSTORE / JC_ANDROID_KEY_ALIAS → keystore.properties → 默认值。
 // ------------------------------------------------------------------
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, readdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs'
+import { join, dirname } from 'node:path'
 import { homedir } from 'node:os'
 import { stdin, stdout } from 'node:process'
 
@@ -119,12 +119,31 @@ async function main() {
   if (!existsSync(apksigner)) fail(`缺少 apksigner：${apksigner}`)
 
   const genAndroid = join(process.cwd(), 'src-tauri', 'gen', 'android')
-  const releaseDir = join(genAndroid, 'app', 'build', 'outputs', 'apk', 'universal', 'release')
-  const src = join(releaseDir, 'app-universal-release.apk')
-  const out = join(releaseDir, 'aligned.apk')
-  if (!existsSync(src)) {
-    fail(`找不到待签名 APK：${src}\n请先执行 npm run tauri:android:build:apk 生成它。`)
+  const releaseRoot = join(genAndroid, 'app', 'build', 'outputs', 'apk')
+
+  // 优先取 arm64 单架构 release 包；找不到再回退 universal。
+  // 排除已对齐/已签名产物（aligned.apk、*.idsig、baselineProfile 等）。
+  const candidates = []
+  if (existsSync(releaseRoot)) {
+    for (const flavor of readdirSync(releaseRoot)) {
+      const dir = join(releaseRoot, flavor, 'release')
+      if (!existsSync(dir)) continue
+      for (const f of readdirSync(dir)) {
+        if (!f.endsWith('.apk')) continue
+        if (f === 'aligned.apk') continue
+        candidates.push({ flavor, file: join(dir, f) })
+      }
+    }
   }
+  // 关键：Tauri `-t aarch64` 实际产物写在 universal/release，但旧版构建可能在
+  // arm64/release 留下历史包。必须按修改时间取最新产物，否则会把旧包重新签名交付。
+  candidates.sort((a, b) => statSync(b.file).mtimeMs - statSync(a.file).mtimeMs)
+  const preferred = candidates[0]
+  if (!preferred) {
+    fail(`找不到待签名 release APK：${releaseRoot}\n请先执行 npm run tauri:android:build:apk 生成它。`)
+  }
+  const src = preferred.file
+  const out = join(dirname(src), 'aligned.apk')
 
   // keystore 信息与口令：环境变量优先，其次 keystore.properties，最后交互输入
   const props = readKeystoreProps()

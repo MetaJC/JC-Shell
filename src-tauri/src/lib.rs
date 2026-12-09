@@ -26,6 +26,7 @@ pub mod services;
 pub mod repositories;
 pub mod menu;
 pub mod locale_state;
+pub mod tray_unread;
 
 use std::sync::Arc;
 
@@ -204,6 +205,69 @@ async fn init_db() -> AppResult<SqlitePool> {
             key TEXT PRIMARY KEY NOT NULL,
             value TEXT NOT NULL,
             updated_at TEXT NOT NULL
+        )"#,
+    )
+    .execute(&pool)
+    .await?;
+
+    // 局域网互传持久化（V2：离线收发）。常驻服务与主程序共享同一 SQLite，
+    // 离线收到的消息/文件落这里，用户稍后打开 JC Shell 时从表中加载历史。
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS lan_device (
+            id TEXT PRIMARY KEY NOT NULL,
+            name TEXT NOT NULL,
+            platform TEXT NOT NULL DEFAULT '',
+            ip TEXT NOT NULL DEFAULT '',
+            port INTEGER NOT NULL DEFAULT 0,
+            last_seen INTEGER NOT NULL DEFAULT 0,
+            app_running INTEGER NOT NULL DEFAULT 0,
+            installed_at INTEGER NOT NULL
+        )"#,
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS lan_message (
+            id TEXT PRIMARY KEY NOT NULL,
+            session_key TEXT NOT NULL,
+            direction TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            peer_id TEXT NOT NULL DEFAULT '',
+            peer_name TEXT NOT NULL DEFAULT '',
+            text TEXT NOT NULL DEFAULT '',
+            file_json TEXT NOT NULL DEFAULT '',
+            ts INTEGER NOT NULL,
+            read INTEGER NOT NULL DEFAULT 0
+        )"#,
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query("CREATE INDEX IF NOT EXISTS idx_lan_message_session ON lan_message(session_key, ts)")
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS lan_transfer (
+            id TEXT PRIMARY KEY NOT NULL,
+            direction TEXT NOT NULL,
+            peer_id TEXT NOT NULL DEFAULT '',
+            name TEXT NOT NULL,
+            size INTEGER NOT NULL DEFAULT 0,
+            received INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL,
+            path TEXT NOT NULL DEFAULT '',
+            session_key TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL
+        )"#,
+    )
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        r#"CREATE TABLE IF NOT EXISTS lan_notify (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL, body TEXT NOT NULL,
+            deep_link TEXT NOT NULL DEFAULT '',
+            session_key TEXT NOT NULL DEFAULT '',
+            ts INTEGER NOT NULL, shown INTEGER NOT NULL DEFAULT 0
         )"#,
     )
     .execute(&pool)
@@ -421,6 +485,86 @@ pub fn run() {
     run_with_ext(ProExtension::default());
 }
 
+/// 后台互传服务模式（登录自启项使用）。该模式下不显示主窗口，仅常驻托盘，
+/// 自动启动局域网互传内核，保证用户未打开主程序时也能收发文件/消息。
+/// 启动项名称在 NSIS hooks.nsh 注册为「JC Shell 文件互传服务」。
+static LAN_HOST_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn is_lan_host_mode() -> bool {
+    LAN_HOST_MODE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 检测启动参数中的 `--lan-host`
+fn detect_lan_host_mode(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--lan-host")
+}
+
+/// 从命令行参数中提取资源管理器右键菜单传入的全部待发送文件路径。
+/// 同时兼容 `--send-to-phone=<path>` 与 `--send-to-phone <path>`；Windows
+/// 多选会把后续文件作为附加 argv 追加（路径本身已由系统正确分词），不能只取第一个。
+fn extract_send_to_phone_paths(args: &[String]) -> Vec<String> {
+    let mut collected = Vec::new();
+    for (i, arg) in args.iter().enumerate() {
+        let mut start = None;
+        if let Some(path) = arg.strip_prefix("--send-to-phone=") {
+            if !path.is_empty() { collected.push(path.to_string()); }
+            start = Some(i + 1);
+        } else if arg == "--send-to-phone" {
+            start = Some(i + 1);
+        }
+        if let Some(from) = start {
+            for next in &args[from..] {
+                if next.starts_with("--") { break; }
+                if !next.is_empty() { collected.push(next.clone()); }
+            }
+            break;
+        }
+    }
+    collected
+}
+
+#[cfg(desktop)]
+fn protect_main_window(window: &tauri::WebviewWindow) {
+    use std::sync::atomic::Ordering;
+    crate::commands::window_cmd::MAIN_CLOSE_READY.store(false, Ordering::SeqCst);
+    let window = window.clone();
+    window.clone().on_window_event(move |event| {
+        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+            // 前端关闭策略就绪前禁止销毁主窗；启动竞态下则安全隐藏到托盘，避免按钮看似失效。
+            api.prevent_close();
+            if !crate::commands::window_cmd::MAIN_CLOSE_READY.load(Ordering::SeqCst) {
+                tracing::info!("[window] 前端关闭策略尚未就绪，隐藏主窗口");
+                let _ = window.hide();
+            }
+        }
+    });
+}
+
+#[cfg(desktop)]
+fn show_main_window(app: &tauri::AppHandle) {
+    let window = if let Some(window) = app.get_webview_window("main") {
+        window
+    } else {
+        let Some(config) = app.config().app.windows.iter().find(|w| w.label == "main").cloned() else {
+            tracing::error!("[window] 主窗口不存在且配置中未找到 main");
+            return;
+        };
+        match tauri::WebviewWindowBuilder::from_config(app, &config).and_then(|builder| builder.build()) {
+            Ok(window) => {
+                protect_main_window(&window);
+                window
+            }
+            Err(e) => {
+                tracing::error!("[window] 重建主窗口失败: {e}");
+                return;
+            }
+        }
+    };
+    if let Err(e) = window.show() { tracing::warn!("[window] 显示主窗口失败: {e}"); }
+    if let Err(e) = window.unminimize() { tracing::warn!("[window] 还原主窗口失败: {e}"); }
+    if let Err(e) = window.set_focus() { tracing::warn!("[window] 聚焦主窗口失败: {e}"); }
+}
+
 /// Tauri 运行时初始化（带外部扩展，由依赖本 crate 的外部工程使用）
 ///
 /// 社区版全部逻辑原样保留，仅在两处插入扩展点：
@@ -437,6 +581,10 @@ pub fn run_with_ext(ext: ProExtension) {
 /// 快照；需要自定义窗口标题 / devUrl / 前端资产的构建目标，必须在自己的 lib.rs
 /// 调用本函数并传入自己工程展开的 context。
 pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) {
+    // 后台互传模式：登录自启项以 `--lan-host` 拉起，全局标记供 setup/单实例回调读取。
+    let argv: Vec<String> = std::env::args().collect();
+    LAN_HOST_MODE.store(detect_lan_host_mode(&argv), std::sync::atomic::Ordering::SeqCst);
+
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -502,17 +650,29 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
     // 本回调无需解析 URL 内容。
     // 移动端（iOS/Android）单实例语义不适用，跳过注册。
     #[cfg(desktop)]
-    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.show();
-            let _ = w.unminimize();
-            let _ = w.set_focus();
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+        // 资源管理器右键「无损免流发送到手机」在 App 已运行时会启动第二个进程，
+        // 由单实例回调接住参数并入队，再激活主窗口让前端消费。
+        let paths = extract_send_to_phone_paths(&argv);
+        if !paths.is_empty() {
+            commands::queue_send_paths(paths);
+            let _ = app.emit("lan:pending-send", ());
         }
+        show_main_window(app);
     }));
     // 生物识别解锁（指纹 / 人脸）：仅移动端接入。桌面端没有该 crate、也没有生物识别桥，
     // 前端的能力开关同样为 false，解锁路径仍只有 PIN —— PC 行为完全不变。
     #[cfg(mobile)]
     let builder = builder.plugin(tauri_plugin_biometric::init());
+    // 局域网互传后台保活（Android 前台服务 + iOS 后台任务），仅移动端接入。
+    #[cfg(mobile)]
+    let builder = builder.plugin(tauri_plugin_lan_keepalive::init());
+    // 扫码登录：手机 APP 相机扫码（桌面端不引入该插件，PC 行为完全不变）
+    #[cfg(mobile)]
+    let builder = builder.plugin(tauri_plugin_barcode_scanner::init());
+    // 系统通知（本地互传来信 Toast）：仅桌面端接入，移动端走 lan_keepalive 原生通知。
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_notification::init());
     let builder = builder
         // 自定义 URL scheme（jc-shell://）：授权页授权成功后通过该协议唤起本应用。
         // 必须注册在 single-instance 之后。
@@ -535,6 +695,36 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
     builder
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(move |app| {
+            #[cfg(target_os = "linux")]
+            if !is_lan_host_mode() {
+                if let Err(e) = services::lan_autostart::ensure_linux_lan_host() {
+                    tracing::warn!("[lan-autostart] 安装 systemd 用户接收服务失败: {e}");
+                }
+            }
+            #[cfg(target_os = "macos")]
+            if !is_lan_host_mode() {
+                if let Err(e) = services::lan_autostart::ensure_macos_lan_host() {
+                    tracing::warn!("[lan-autostart] 安装 macOS 后台接收服务失败: {e}");
+                }
+            }
+
+            // 资源管理器右键「无损免流发送到手机」冷启动时：前端尚未挂载，
+            // 先把 --send-to-phone 的路径入队，前端进入互传页后再取走发送。
+            #[cfg(desktop)]
+            {
+                let args: Vec<String> = std::env::args().collect();
+                let paths = extract_send_to_phone_paths(&args);
+                if !paths.is_empty() {
+                    commands::queue_send_paths(paths);
+                    // 冷启动时前端尚未挂载，延迟重发事件让 App.vue 切到互传页
+                    // （路径已全部在 PENDING_SEND_PATHS 里，前端挂载后一次取走）。
+                    let app_handle = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                        let _ = app_handle.emit("lan:pending-send", ());
+                    });
+                }
+            }
             // Android：dirs::config_dir() 返回 None，paths::app_data_dir() 会回退到
             // CWD（"/"，只读），SQLite/配置写入全部报 "Read-only file system"。
             // 在 setup 最早期把 Tauri 解析出的应用私有数据目录
@@ -562,8 +752,32 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
             #[cfg(any(windows, target_os = "linux"))]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
-                if let Err(e) = app.deep_link().register_all() {
+                if cfg!(debug_assertions) {
+                    tracing::info!("[deep-link] 开发构建跳过协议注册，避免覆盖已安装的正式客户端");
+                } else if let Err(e) = app.deep_link().register_all() {
                     tracing::warn!("[deep-link] 注册 jc-shell:// 协议失败: {e}");
+                }
+            }
+
+            {
+                use tauri::Emitter;
+                use tauri_plugin_deep_link::DeepLinkExt;
+                let emit_transfer_link = |app: &tauri::AppHandle, url: tauri::Url| {
+                    if url.host_str() != Some("transfer") { return; }
+                    commands::queue_deep_link(url.to_string());
+                    let _ = app.emit("lan:deep-link", url.to_string());
+                };
+                let app_handle = app.handle().clone();
+                let callback_app = app_handle.clone();
+                app.deep_link().on_open_url(move |event| {
+                    for url in event.urls() {
+                        emit_transfer_link(&callback_app, url);
+                    }
+                });
+                if let Ok(Some(urls)) = app.deep_link().get_current() {
+                    for url in urls {
+                        emit_transfer_link(&app_handle, url);
+                    }
                 }
             }
 
@@ -640,6 +854,11 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
                 });
             }
 
+            #[cfg(desktop)]
+            if let Some(main) = app.get_webview_window("main") {
+                protect_main_window(&main);
+            }
+
             // 系统托盘：「最小化到托盘」后窗口隐藏，托盘是唯一的恢复/退出入口。
             // 菜单：打开主窗口 / 设置 / 检查更新 / 退出进程
             // 检查更新：通过 emit 事件通知前端 update store 调 check_update command，
@@ -648,17 +867,8 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
             {
                 use tauri::{
                     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-                    Emitter, Manager,
+                    Emitter,
                 };
-                /// 恢复主窗口：show + unminimize + set_focus
-                /// （托盘左键单击与菜单「打开主窗口」共用同一套逻辑）
-                fn show_main_window(app: &tauri::AppHandle) {
-                    if let Some(w) = app.get_webview_window("main") {
-                        let _ = w.show();
-                        let _ = w.unminimize();
-                        let _ = w.set_focus();
-                    }
-                }
                 let menu = crate::menu::build_tray_menu_items(
                     app.handle(),
                     &crate::locale_state::current_locale(),
@@ -668,9 +878,10 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
                 })?;
                 // 托盘事件回调要求 'static，先克隆一份 AppHandle 移入闭包
                 let tray_app_handle = app.handle().clone();
+                tray_unread::register(app.handle().clone(), tray_icon.clone().to_owned());
                 TrayIconBuilder::with_id("jc-shell-tray")
                     .icon(tray_icon)
-                    .tooltip("JC Shell")
+                    .tooltip(if is_lan_host_mode() { "JC Shell 文件互传服务" } else { "JC Shell" })
                     .menu(&menu)
                     // 仅右键弹菜单；左键改由 on_tray_icon_event 直接打开主窗口
                     .show_menu_on_left_click(false)
@@ -692,10 +903,7 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
                         // 检查更新：emit 事件到 main webview，前端 update store 监听后调 check_update command
                         "check_update" => {
                             // 1) 把主窗口 show 出来（避免用户在看不到窗口的情况下点检查更新）
-                            if let Some(w) = app.get_webview_window("main") {
-                                let _ = w.show();
-                                let _ = w.unminimize();
-                            }
+                            show_main_window(app);
                             // 2) emit 事件
                             if let Err(e) = app.emit_to("main", "tray://check_update", ()) {
                                 tracing::warn!("托盘检查更新：emit 事件失败: {e}");
@@ -721,6 +929,28 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
                         }
                     })
                     .build(app)?;
+            }
+
+            // 后台互传模式：不显示任何窗口，直接拉起互传内核（UDP 发现 + HTTP 文件服务）。
+            // 托盘已构建 → 即使所有窗口隐藏，进程也不会退出（Tauri 托盘保活）。
+            #[cfg(desktop)]
+            if is_lan_host_mode() {
+                // 主窗口配置 visible=false；前端 MainWindow.vue 的 onMounted 会在首帧后
+                // 主动 show（避免白屏）。后台模式下前端通过 is_lan_host_mode 命令跳过该 show，
+                // 这里再做一次 hide 兜底。
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.hide();
+                }
+                let host_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    match commands::lan_start_inner(&host_app).await {
+                        Ok(info) => tracing::info!(
+                            "[lan-host] 后台互传服务已启动: {} ({}:{})",
+                            info.name, info.ip, info.port
+                        ),
+                        Err(e) => tracing::error!("[lan-host] 互传内核启动失败: {e}"),
+                    }
+                });
             }
 
             // AppState（含 SQLite pool）异步初始化，完成后 manage + 加载 OAuth 配置
@@ -756,6 +986,8 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
             // 兜底：主窗口初始 visible=false，正常由前端 JS 在 onMounted 调 show()；
             // 若 WebView2/前端异常导致 JS 未执行，窗口会永远不可见（进程存在但无窗口）。
             // 启动 5 秒后若仍不可见则强制显示并告警，避免“卡死”假象。
+            // 后台互传模式（--lan-host）必须保持隐藏，跳过此兜底。
+            if is_lan_host_mode() { return Ok(()); }
             let fallback_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -830,9 +1062,14 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
             // auth: APP 内手机号登录（移动端）
             commands::phone_captcha_get, commands::phone_captcha_check,
             commands::phone_sms_send, commands::phone_sms_cooldown, commands::phone_login,
+            // 扫码登录
+            commands::qr_login_create, commands::qr_login_status, commands::qr_login_cancel,
+            commands::qr_scan, commands::qr_confirm,
             // window
             commands::open_settings, commands::open_feedback, commands::open_profile,
-            commands::open_external_url,
+            commands::open_external_url, commands::os_navigation_insets,
+            commands::main_close_handler_ready,
+            commands::get_login_expired_suppressed, commands::set_login_expired_suppressed,
             commands::tab_ghost_begin, commands::tab_ghost_snap, commands::tab_ghost_unsnap,
             commands::tab_ghost_cancel, commands::sync_zen_mode,
             // update
@@ -865,6 +1102,44 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
             commands::remote_client_probe,
             // locale
             locale_state::get_app_locale, locale_state::set_app_locale,
+            // 局域网互传（社区版功能）
+            commands::lan_start, commands::lan_stop, commands::lan_status,
+            commands::lan_keepalive_config,
+            commands::lan_devices, commands::lan_transfers, commands::lan_send_file,
+            commands::lan_pick_file, commands::lan_send_bytes, commands::lan_send_text,
+            commands::lan_send_perf_log, commands::lan_open_perf_log,
+            commands::lan_pick_save_path, commands::lan_save_to_uri,
+            commands::lan_video_data, commands::lan_query_open_with, commands::lan_open_with_package,
+            commands::lan_read_text, commands::lan_read_binary, commands::lan_pdf_uri,
+            commands::lan_pdf_info, commands::lan_pdf_page,             commands::lan_local_media_url, commands::lan_video_thumbnail,
+            commands::lan_video_external_required,
+            commands::lan_create_temp_download, commands::lan_remove_temp_download,
+            commands::lan_save_as, commands::lan_save_to_gallery, commands::lan_local_path,
+            commands::lan_cancel, commands::lan_pause, commands::lan_resume, commands::lan_retry,
+            commands::lan_take_pending_send, commands::lan_queue_offline_file,
+            commands::lan_queue_offline_bytes,
+            commands::lan_outbox_retention_days, commands::lan_set_outbox_retention_days,
+            commands::lan_open_file, commands::lan_open_path,
+            commands::lan_reveal_path,
+            commands::lan_copy_file, commands::lan_download_received,
+            commands::lan_copy_to_gallery, commands::lan_copy_to_downloads,
+            commands::lan_copy_file_to_clipboard, commands::lan_read_clipboard_paths,
+            commands::lan_save_media_store,
+            commands::lan_share_file,
+            commands::lan_save_to_downloads,
+            commands::lan_pick_gallery_images,
+            commands::lan_request_permission, commands::lan_request_background,
+            commands::lan_scan_qr, commands::lan_camera_state, commands::lan_open_app_settings,
+            commands::lan_restore_webview_bg,
+            commands::lan_show_notification, commands::lan_set_badge, commands::lan_reveal_transfer,
+            commands::lan_load_messages, commands::lan_load_known_devices, commands::lan_get_ui_devices,
+            commands::lan_forget_device,
+            commands::lan_take_pending_deep_links,
+            commands::lan_notification_status, commands::lan_open_notification_settings,
+            commands::lan_mark_read, tray_unread::lan_set_tray_unread,
+            commands::is_lan_host_mode, commands::lan_image_data, commands::lan_open_with,
+            commands::lan_play_video, commands::lan_play_video_in_app,
+            commands::lan_diag, commands::lan_probe,
             ]);
             // ===== 外部扩展点 2：命令分发 =====
             // pro_ 前缀 → 外部扩展处理器；其余命令 → 社区版命令表（行为不变）

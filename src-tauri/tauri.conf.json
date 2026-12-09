@@ -46,7 +46,7 @@
             }
 ],
                 "security":  {
-                                 "csp":  "default-src \u0027self\u0027; connect-src ipc: http://ipc.localhost http://127.0.0.1:* http://localhost:* ws://localhost:* wss://localhost:* https://*; img-src \u0027self\u0027 asset: https://asset.localhost data: https:; style-src \u0027self\u0027 \u0027unsafe-inline\u0027; script-src \u0027self\u0027; font-src \u0027self\u0027 data:; frame-src \u0027self\u0027 https: http:;",
+                                 "csp":  "default-src \u0027self\u0027; connect-src ipc: http://ipc.localhost http://127.0.0.1:* http://localhost:* ws://localhost:* wss://localhost:* https://*; media-src \u0027self\u0027 asset: http://asset.localhost https://asset.localhost http://127.0.0.1:* http://localhost:* blob: data:; img-src \u0027self\u0027 asset: http://asset.localhost https://asset.localhost data: https:; style-src \u0027self\u0027 \u0027unsafe-inline\u0027; script-src \u0027self\u0027; font-src \u0027self\u0027 data:; frame-src \u0027self\u0027 https: http:;",
                                  "assetProtocol":  {
                                                        "enable":  true,
                                                        "scope":  [
@@ -69,6 +69,7 @@
                    "shortDescription":  "JC Shell — SSH Terminal with AI Assistant",
                    "longDescription":  "跨平台高性能 SSH 终端 + AI 助手，支持本地 Ollama 与远程大模型。",
                    "copyright":  "Copyright (c) 2026 JC",
+                   "resources":  ["icons/icon.ico", "binaries/jc-lan-service*"],
                    "windows":  {
                                    "nsis":  {
                                                 "languages":  [

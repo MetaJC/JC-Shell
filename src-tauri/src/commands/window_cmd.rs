@@ -15,6 +15,7 @@
 //! 窗口控制命令（独立子窗口管理）
 //! 作者：JC
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
@@ -22,6 +23,13 @@ use tauri_plugin_opener::OpenerExt;
 
 use crate::common::{AppError, AppResult, OAUTH_DEFAULT_SERVER_BASE_URL};
 use crate::services::auth::OAuthClient;
+
+pub static MAIN_CLOSE_READY: AtomicBool = AtomicBool::new(false);
+
+#[tauri::command]
+pub fn main_close_handler_ready() {
+    MAIN_CLOSE_READY.store(true, Ordering::SeqCst);
+}
 
 /// 在系统默认浏览器/应用中打开一个外部 URL（用户协议、隐私政策等外链）。
 ///
@@ -599,4 +607,50 @@ fn url_encode_segment(s: &str) -> String {
         }
     }
     out
+}
+
+/// 是否已在「登录状态已失效」弹窗勾选不再提示。
+/// 标记写在数据目录（%AppData%\JC Shell），NSIS 卸载 hook 会删除该文件，
+/// 因此重装软件后自动恢复提示。
+#[tauri::command]
+pub fn get_login_expired_suppressed() -> bool {
+    crate::common::paths::app_data_dir()
+        .join("suppress_login_expired.txt")
+        .exists()
+}
+
+/// 设置/取消「登录状态已失效不再提示」
+#[tauri::command]
+pub fn set_login_expired_suppressed(value: bool) -> AppResult<()> {
+    let path = crate::common::paths::app_data_dir().join("suppress_login_expired.txt");
+    if value {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, b"1")?;
+    } else if path.exists() {
+        std::fs::remove_file(&path)?;
+    }
+    Ok(())
+}
+
+/// 读取系统底部导航栏信息（仅移动端有意义）。
+/// edge-to-edge WebView 铺满整屏，前端无法从 innerHeight/safe-area 判断
+/// 是否存在传统安卓三键导航栏，必须由原生读 WindowInsets 并上报。
+#[tauri::command]
+pub fn os_navigation_insets(app: AppHandle) -> AppResult<serde_json::Value> {
+    #[cfg(mobile)]
+    {
+        use tauri_plugin_lan_keepalive::LanKeepAliveExt;
+        if let Ok(v) = app.lan_keepalive().navigation_insets() {
+            return Ok(serde_json::json!({
+                "bottomDp": v.bottom_dp,
+                "gestureDp": v.gesture_dp,
+                "traditional": v.traditional,
+            }));
+        }
+    }
+    #[cfg(not(mobile))]
+    let _ = app;
+    Ok(serde_json::json!({ "bottomDp": 0.0, "gestureDp": 0.0, "traditional": false }))
 }

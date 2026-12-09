@@ -17,7 +17,8 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2.0", features = [] }
 
 [dependencies]
-tauri = { version = "2.0", features = ["protocol-asset", "tray-icon"] }
+tauri = { version = "2.0", features = ["protocol-asset", "tray-icon", "image-png", "image-ico"] }
+libc = "0.2"
 tauri-plugin-os = "2.0"
 tauri-plugin-shell = "2.0"
 tauri-plugin-opener = "2.0"
@@ -39,6 +40,8 @@ once_cell = "1"
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite", "chrono", "macros"] }
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "5"
+# 局域网互传：枚举本机网卡逐接口广播（多网卡环境下默认路由广播会走错出口）
+if-addrs = "0.13"
 
 # AI 调用（M3 启用）
 # reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"], default-features = false }
@@ -76,6 +79,8 @@ reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"], defau
 
 # keyring v3 默认不带任何平台后端，必须按 target 显式开启，否则会静默回退到
 # 内存 mock（set 返回 Ok 但 get 永远 NoEntry），导致安全密码无法真正持久化。
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -87,6 +92,14 @@ keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 #（gen/ 不入库且会被 `tauri android init` 重建，手写的原生代码会被抹掉）。
 [target.'cfg(any(target_os = "ios", target_os = "android"))'.dependencies]
 tauri-plugin-biometric = "2"
+# 扫码登录：相机扫码（Android ML Kit / iOS AVCapture），仅 mobile target 编译。
+tauri-plugin-barcode-scanner = "2.5.3"
+# 局域网互传后台保活：Android 前台服务常驻 + WiFi/WakeLock，iOS 后台任务续期。
+# 本地插件（vendor），桌面端不引入，PC 行为完全不变。
+tauri-plugin-lan-keepalive = "0.1.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
 
 # 桌面平台专属依赖：iOS/Android 移动端不适用，按 target 排除，
 # 保证 PC 端依赖与功能完全不变。
@@ -95,6 +108,9 @@ tauri-plugin-biometric = "2"
 # 避免第二个实例因 WebView2 用户数据目录被占用（ERROR_BUSY）产生空白无响应窗口。
 # deep-link feature：新进程收到的 jc-shell:// 协议参数会被识别并转发给已运行实例。
 tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+# 系统通知（本地互传来信的桌面 Toast）：仅桌面端引入；
+# 移动端走 lan-keepalive 原生通知，不引入本插件。
+tauri-plugin-notification = "2"
 # 原生文件对话框（数据导出另存为）
 rfd = "0.15"
 # 本地 PTY（本地终端）
@@ -126,11 +142,12 @@ pro-edition = []
 # 仅 Windows：WebView2 的 COM 绑定，用于在运行时调 AreDevToolsEnabled = false 彻底禁用 DevTools。
 # Tauri 2 在 debug 构建中默认启用 DevTools 且运行时 API 无法关闭，必须走原生 WebView2 接口。
 [target.'cfg(target_os = "windows")'.dependencies]
-# 版本必须与 tauri/wry 使用的一致（0.38.x），否则类型互不兼容、无法 QueryInterface
-webview2-com = "0.38"
+# 版本必须与 tauri/wry 实际使用的一致；tauri 2.13 起内部使用 webview2-com 0.39.x / windows-core 0.62.x，
+# 否则 ICoreWebView2Settings 与 Interface::cast 来自不同 windows_core 版本，编译报 E0277。
+webview2-com = "0.39"
 # 仅用于把 ICoreWebView2Settings 转成 Settings3 以调用 SetAreBrowserAcceleratorKeysEnabled
 # （禁用 Ctrl+Shift+I / F12 等浏览器加速键）
-windows-core = "0.61"
+windows-core = "0.62"
 # keyring v3 必须显式启用 Windows 原生凭据管理器后端，否则会静默回退到内存 mock。
 keyring = { version = "3", features = ["windows-native"] }
 
@@ -146,4 +163,8 @@ russh-cryptovec = { path = "vendor/russh-cryptovec-0.50.2" }
 # 补丁内容：AuthOptions.allowedAuthenticators（weak/strong）+ status 回传 biometryTypes（全部模态）。
 # 升级插件时必须重新套用这两处改动（见 vendor/tauri-plugin-biometric-2.3.3 内注释）。
 tauri-plugin-biometric = { path = "vendor/tauri-plugin-biometric-2.3.3" }
+# 局域网互传后台保活插件（本地实现，见 vendor/tauri-plugin-lan-keepalive）。
+tauri-plugin-lan-keepalive = { path = "vendor/tauri-plugin-lan-keepalive" }
+# Windows 托盘全透明图标：使用 32bpp DIB + CreateIconIndirect，避免黑底。
+tray-icon = { path = "vendor/tray-icon-0.24.2" }
 

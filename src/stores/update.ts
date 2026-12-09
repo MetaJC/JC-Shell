@@ -168,6 +168,8 @@ export const useUpdateStore = defineStore('update', () => {
   let startupTimer: number | null = null
   let progressUnlisten: (() => void) | null = null
   let bgDownloadTimer: number | null = null
+  /** 启动自动检查失败是否已提示过：每次软件启动仅允许弹一次失败提示 */
+  let startupErrorNotified = false
 
   const updateReady = computed(() => status.value === 'DOWNLOADED' && !!downloadInfo.value)
   const updateAvailable = computed(() => status.value === 'AVAILABLE')
@@ -346,7 +348,15 @@ export const useUpdateStore = defineStore('update', () => {
       // 仅在控制台记录详细错误（含后端地址等内部信息），客户端只展示友好文案，不暴露后端接口地址
       console.warn('检查更新失败', e)
       errorMsg.value = useI18nStore().t('settings.about.updateCheckFail')
-      if (mode === 'manual' || mode === 'auto_startup') dialogVisible.value = true
+      // 失败提示限流：手动检查必弹；启动自动检查每次软件运行只弹一次，
+      // 之后（含定时轮询）静默记录，避免网络不通时反复打扰用户。
+      if (mode === 'manual') {
+        dialogVisible.value = true
+      } else if (!startupErrorNotified) {
+        // 启动首检、定时轮询、后台恢复等自动路径共用这一次额度，避免手机端连续弹窗。
+        startupErrorNotified = true
+        dialogVisible.value = true
+      }
       return null
     }
   }

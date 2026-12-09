@@ -1,0 +1,4 @@
+"$schema" = "schemas/schema.json"
+[default]
+description = "LAN keep-alive plugin default permissions."
+permissions = ["allow-start", "allow-stop", "allow-is-active"]

@@ -90,6 +90,8 @@ const SETTING_KEY_PREFIX = 'host_manager'
 export const ANON_OWNER = 'anon'
 /** 旧版本(全局共用一份)的单键: 升级后由第一个加载的账号继承, 随后删除 */
 const LEGACY_SETTING_KEY = 'host_manager'
+/** 与账号无关的本地缓存: 未登录时兜底展示最近一次落盘的会话列表 */
+const LOCAL_CACHE_KEY = 'host_manager:local_cache'
 /** 数据版本：v2 → v3 自动迁移(补 meta)；高于本版本的未知格式只展示不落盘 */
 export const HOST_DATA_VERSION = 3
 
@@ -426,6 +428,8 @@ export const useHostStore = defineStore('host', () => {
       const legacy = await invoke<string | null>('get_setting', { key: LEGACY_SETTING_KEY })
       if (!legacy) return null
       await invoke('set_setting', { key: targetKey, value: legacy })
+      // 旧数据同时进本地缓存：即使之后以匿名身份打开，也有列表可展示
+      await invoke('set_setting', { key: LOCAL_CACHE_KEY, value: legacy })
       await invoke('delete_setting', { key: LEGACY_SETTING_KEY })
       console.info('[host] 会话列表已迁移到账号作用域:', targetKey)
       return legacy
@@ -554,7 +558,13 @@ export const useHostStore = defineStore('host', () => {
       if (useSettingsStore().settings.encryptCredentials) {
         value = await encryptText(value)
       }
-      await invoke('set_setting', { key: key ?? loadedKey ?? scopeKey(currentOwner()), value })
+      const targetKey = key ?? loadedKey ?? scopeKey(currentOwner())
+      await invoke('set_setting', { key: targetKey, value })
+      // 同步一份与账号无关的本地缓存：未登录时兜底展示最近一次落盘的会话列表。
+      // 只在写"当前归属域"时镜像，避免迁移/预览旧键时把缓存冲成别的数据。
+      if (targetKey === loadedKey) {
+        await invoke('set_setting', { key: LOCAL_CACHE_KEY, value })
+      }
       // 通知同机其他窗口重读: 它的内存此刻已经是旧数据
       notifyHostsChanged()
     } catch (e) {
@@ -628,6 +638,11 @@ export const useHostStore = defineStore('host', () => {
       if (!json) {
         // 首次升级到按账号隔离: 继承旧的全局单键(仅第一个账号能拿到历史数据)
         json = await adoptLegacyData(key)
+      }
+      if (!json && !useAuthStore().isAuthenticated) {
+        // 未登录时用账号无关的本地缓存兜底，避免匿名域光秃秃空白。
+        // 已登录仍以账号键优先，绝不把上一个身份的缓存串到新账号。
+        json = await invoke<string | null>('get_setting', { key: LOCAL_CACHE_KEY })
       }
       if (!json) {
         // 该账号本机首次使用: 只装空列表, 不预填演示主机, 也不写盘(写盘会生成一个无内容的云端文档占位)

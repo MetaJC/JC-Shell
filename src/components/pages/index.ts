@@ -22,7 +22,9 @@
 import type { Component } from 'vue'
 import FtpPage from './FtpPage.vue'
 import PortForwardPage from '@/components/portforward/PortForwardPage.vue'
-// 移动端底部导航的独立页面（会话 / SFTP / 仪表盘 / 我的）
+import LanTransferPage from './LanTransferPage.vue'
+import LanHistoryPage from './LanHistoryPage.vue'
+// 移动端独立页面（会话 / SFTP / 仪表盘 / 我的；仪表盘由终端快捷操作进入）
 import MobileSessionsPage from './mobile/MobileSessionsPage.vue'
 import MobileSftpPage from './mobile/MobileSftpPage.vue'
 import MobileDashboardPage from './mobile/MobileDashboardPage.vue'
@@ -31,8 +33,10 @@ import MobileProfilePage from './mobile/MobileProfilePage.vue'
 export const DOCK_PAGES: Record<string, Component> = {
   ftp: FtpPage,
   portForward: PortForwardPage,
+  lanTransfer: LanTransferPage,
+  lanHistory: LanHistoryPage,
   /**
-   * 以下 4 个页面仅由移动端底部导航（MobileTabBar）选中。
+   * 以下 4 个页面仅由移动端使用（仪表盘由终端页快捷操作进入，其余由底部导航选中）。
    * 桌面端导航只有 terminal / ftp / portForward 三项，因此这些 id 在桌面端不可达，
    * 桌面行为与本次改动前完全一致。
    */

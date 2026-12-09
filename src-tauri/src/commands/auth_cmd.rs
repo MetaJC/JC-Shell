@@ -21,7 +21,10 @@ use tauri::{AppHandle, Emitter};
 
 use crate::common::AppResult;
 use crate::repositories::setting_repo::SettingRepository;
-use crate::services::auth::{AuthClientConfig, AuthState, AuthService, OAuthClient, PhoneCaptchaData};
+use crate::services::auth::{
+    AuthClientConfig, AuthState, AuthService, OAuthClient, PhoneCaptchaData, QrConfirmResult,
+    QrStatus, QrTicket,
+};
 use crate::AppState;
 
 /// 持久化 OAuth 配置的 setting key
@@ -123,6 +126,64 @@ pub async fn phone_sms_cooldown(
     oauth: tauri::State<'_, Arc<OAuthClient>>,
 ) -> AppResult<i64> {
     oauth.phone_sms_cooldown(phone).await
+}
+
+// ===== 扫码登录（PC 生成二维码 ↔ 手机 APP 扫码确认） =====
+
+/// PC：创建扫码票据（二维码内容由 qrContent 在前端渲染）
+#[tauri::command]
+pub async fn qr_login_create(
+    platform: Option<String>,
+    device_id: Option<String>,
+    os_family: Option<String>,
+    app_version: Option<String>,
+    oauth: tauri::State<'_, Arc<OAuthClient>>,
+) -> AppResult<QrTicket> {
+    oauth.qr_create(platform, device_id, os_family, app_version).await
+}
+
+/// PC：轮询状态；CONFIRMED 时验证并保存 token，广播登录态到所有窗口
+#[tauri::command]
+pub async fn qr_login_status(
+    app: AppHandle,
+    ticket: String,
+    oauth: tauri::State<'_, Arc<OAuthClient>>,
+) -> AppResult<QrStatus> {
+    let status = oauth.qr_status(&ticket).await?;
+    if status.status == "CONFIRMED" {
+        let access = status.access_token.clone().unwrap_or_default();
+        let refresh = status.refresh_token.clone().unwrap_or_default();
+        let user = oauth.finish_qr_login(&access, &refresh, status.expires_in).await?;
+        let _ = app.emit("auth_state_changed", AuthState::Authenticated { user });
+    }
+    Ok(status)
+}
+
+/// PC：取消二维码
+#[tauri::command]
+pub async fn qr_login_cancel(
+    ticket: String,
+    oauth: tauri::State<'_, Arc<OAuthClient>>,
+) -> AppResult<()> {
+    oauth.qr_cancel(&ticket).await
+}
+
+/// 手机：扫码后标记已扫描（匿名）
+#[tauri::command]
+pub async fn qr_scan(
+    ticket: String,
+    oauth: tauri::State<'_, Arc<OAuthClient>>,
+) -> AppResult<()> {
+    oauth.qr_scan(&ticket, None).await
+}
+
+/// 手机：确认登录（Bearer JWT，手机端需已登录）
+#[tauri::command]
+pub async fn qr_confirm(
+    ticket: String,
+    oauth: tauri::State<'_, Arc<OAuthClient>>,
+) -> AppResult<QrConfirmResult> {
+    oauth.qr_confirm(&ticket).await
 }
 
 /// 手机号 + 验证码一步登录

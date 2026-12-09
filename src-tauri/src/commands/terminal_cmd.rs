@@ -513,7 +513,8 @@ pub async fn upload_file_bytes(
         .next()
         .unwrap_or("file")
         .to_string();
-    let tmp = std::env::temp_dir().join(format!("jc-upload-{}-{}", dto.transfer_id, name));
+    let tmp = crate::common::paths::writable_temp_dir()
+        .join(format!("jc-upload-{}-{}", dto.transfer_id, name));
     tokio::fs::write(&tmp, &data)
         .await
         .map_err(|e| AppError::Ssh(format!("写入临时文件失败 {}: {e}", tmp.display())))?;
@@ -543,9 +544,22 @@ pub async fn download_file(
         let lock = manager.sessions.lock().unwrap();
         lock.get(&dto.session_id).and_then(|e| e.ssh.clone())
     };
-    let ssh = ssh_handle.ok_or_else(|| AppError::Ssh("会话未连接".into()))?;
+    let ssh = ssh_handle.ok_or_else(|| {
+        tracing::warn!(session_id = %dto.session_id, "远程文件下载失败：会话未连接");
+        AppError::Ssh("会话未连接".into())
+    })?;
     let cancel = begin_transfer(&dto.transfer_id);
     let result = ssh.download_path(&app, &dto.transfer_id, &dto.remote_path, &dto.local_path, cancel).await;
+    if let Err(e) = &result {
+        tracing::warn!(
+            session_id = %dto.session_id,
+            transfer_id = %dto.transfer_id,
+            remote_path = %dto.remote_path,
+            local_path = %dto.local_path,
+            error = %e,
+            "远程文件下载失败"
+        );
+    }
     end_transfer(&dto.transfer_id);
     result
 }
@@ -614,7 +628,7 @@ pub async fn transfer_remote_file(
                 // ssh→ssh 中转：目录用临时目录，文件用临时文件；两段共用同一进度条目（后段覆盖前段进度）
                 let src = src_ssh.ok_or_else(|| AppError::Ssh("源会话未连接".into()))?;
                 let dst = dst_ssh.ok_or_else(|| AppError::Ssh("目标会话未连接".into()))?;
-                let tmp = std::env::temp_dir().join(format!(
+                let tmp = crate::common::paths::writable_temp_dir().join(format!(
                     "jc_transfer_{}{}",
                     crate::common::security::gen_session_id(),
                     if is_dir { "_dir" } else { "" }

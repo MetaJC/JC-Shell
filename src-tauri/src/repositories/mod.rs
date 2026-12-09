@@ -20,3 +20,4 @@ pub mod session_repo;
 pub mod ai_chat_repo;
 pub mod plugin_repo;
 pub mod setting_repo;
+pub mod lan_repo;

@@ -29,8 +29,32 @@
  *   3. 平台来源三级：dev 覆盖 > Tauri OS 插件（同步读取，最可靠）> UA 兜底。
  */
 import * as os from '@tauri-apps/plugin-os'
+import { invoke } from '@/api'
 
 export type PlatformType = 'windows' | 'linux' | 'macos' | 'android' | 'ios' | 'unknown'
+
+export interface NavigationInsets {
+  bottomDp: number
+  gestureDp: number
+  traditional: boolean
+}
+
+/**
+ * 读取系统底部导航栏信息，用于区分全面屏手势与传统安卓三键导航栏。
+ * edge-to-edge WebView 铺满整屏，JS 侧从 innerHeight / env(safe-area-inset-bottom)
+ * 都量不到导航栏高度，必须由原生读 WindowInsets（见 os_navigation_insets 命令）。
+ */
+export async function detectNavigationInsets(): Promise<NavigationInsets> {
+  if (!isAndroidWebview()) {
+    return { bottomDp: 0, gestureDp: 0, traditional: false }
+  }
+  try {
+    const r = await invoke<NavigationInsets>('os_navigation_insets')
+    return r || { bottomDp: 0, gestureDp: 0, traditional: false }
+  } catch {
+    return { bottomDp: 0, gestureDp: 0, traditional: false }
+  }
+}
 
 /** dev 覆盖用：localStorage key（仅在开发期生效） */
 const DEV_OVERRIDE_KEY = 'jc:platform-override'
@@ -143,6 +167,11 @@ export const CAP = {
    * 故用本命令内登录代替桌面端的 OAuth 跳转；桌面端仍走 OAuth，不受影响。
    */
   appPhoneLogin: (): boolean => isMobileWebview(),
+  /**
+   * 扫码登录电脑（相机扫码）：仅移动端 APP 启用。
+   * 依赖 tauri-plugin-barcode-scanner（仅 mobile target 编译），桌面端不引入该插件。
+   */
+  appQrScanLogin: (): boolean => isMobileWebview(),
   /**
    * 连接会话时的「连接中」过渡遮罩：仅移动端启用。
    * 桌面端连接过程直接显示在终端里（已有 connecting 文本 + 状态条），不需要全屏遮罩；

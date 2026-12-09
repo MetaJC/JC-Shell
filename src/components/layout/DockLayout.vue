@@ -122,10 +122,11 @@
         </div>
       </div>
 
-      <!-- 移动端：屏幕底部导航栏（会话 / 终端 / SFTP / 仪表盘 / 我的）。
+      <!-- 移动端：屏幕底部导航栏（会话 / 终端 / 互传 / SFTP / 我的）。
            与桌面 SideDock 共用同一个 dock store，「当前页在前台」只有一份真相，
            因此两个平台下的切页语义完全一致，只是导航形态不同（底部横排 vs 左侧竖排）。 -->
-      <MobileTabBar v-if="!chromeHidden && isMobile" />
+      <!-- 互传页与聊天记录页移动端为整页形态（页内左上返回），不显示底部导航 -->
+      <MobileTabBar v-if="!chromeHidden && isMobile && activePage !== 'lanTransfer' && activePage !== 'lanHistory'" />
     </div>
 
     <!-- 移动端子页面（新建/编辑会话等）：整页覆盖在底部导航之上，从右滑入、返回时滑出。

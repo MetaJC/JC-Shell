@@ -50,6 +50,22 @@ pub fn set_app_data_dir_override(dir: PathBuf) {
     let _ = APP_DATA_DIR_OVERRIDE.set(dir);
 }
 
+/// 可写临时目录。
+/// Android 上 std::env::temp_dir() 通常解析为 /data/local/tmp，普通 App 进程
+/// 没有写权限（os error 13），必须改用应用私有数据目录下的 tmp。
+pub fn writable_temp_dir() -> PathBuf {
+    #[cfg(mobile)]
+    {
+        let dir = app_data_dir().join("tmp");
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+    #[cfg(not(mobile))]
+    {
+        std::env::temp_dir()
+    }
+}
+
 /// 应用数据目录：%AppData%\JC Shell（与安装目录隔离，卸载不清除）
 pub fn app_data_dir() -> PathBuf {
     if let Some(dir) = APP_DATA_DIR_OVERRIDE.get() {
@@ -67,11 +83,47 @@ pub fn legacy_data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(".").join(APP_DIR_NAME))
 }
 
+/// 局域网互传共享数据目录（V2 系统服务方案）
+///
+/// SYSTEM 服务运行在 Session 0，其 %AppData% 指向 systemprofile，与用户 GUI 的
+/// %AppData% 不同 → 两边看到不同 DB。互传子系统改用所有用户可访问的公共目录：
+///   Windows: C:\ProgramData\JC Shell\lan
+///   macOS/Linux: /var/lib 不可写时用 /tmp 下的固定目录（仅桌面端服务模式）
+/// 安装时由 NSIS hook 用 icacls 授予 Users 组写权限。
+/// 注意：只给互传子系统用，**不改**全局 app_data_dir()（避免影响 SSH/配置/更新）。
+static LAN_SHARED_DIR_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
+
+pub fn set_lan_shared_dir_override(dir: PathBuf) {
+    let _ = LAN_SHARED_DIR_OVERRIDE.set(dir);
+}
+
+pub fn lan_shared_dir() -> PathBuf {
+    if let Some(dir) = LAN_SHARED_DIR_OVERRIDE.get() {
+        return dir.clone();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let base = std::env::var_os("ProgramData")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+        base.join("JC Shell").join("lan")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        app_data_dir().join("lan-shared")
+    }
+}
+
 /// SSH 私钥托管目录：%AppData%\JC Shell\ssh-keys
 /// 会话只保存私钥"内容"，连接前由 ssh_key_cmd 落到这里供 russh 读取，
 /// 这样用户删掉原文件也不影响已保存的会话。
 pub fn ssh_keys_dir() -> PathBuf {
     app_data_dir().join(SSH_KEYS_DIR_NAME)
+}
+
+/// 互传测速诊断日志文件（仅 [lan-perf] 汇总行，release 无控制台时从这里取）。
+pub fn perf_log_file() -> PathBuf {
+    app_data_dir().join("logs").join("lan-perf.log")
 }
 
 /// WebView2 数据目录：%LocalAppData%\jcshell-webview2（另一构建目标为 jcshell-pro-webview2）

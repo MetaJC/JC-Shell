@@ -28,6 +28,15 @@
         <div class="m-profile__meta">{{ metaText }}</div>
       </div>
       <span v-if="isLoggedIn && points !== null" class="m-profile__points">{{ t('profile.points') }} {{ points }}</span>
+      <button v-if="capQrScanLogin" class="m-profile__qr" :title="t('profile.scanLogin')" @click.stop="showQrScan = true">
+        <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M4 9V4h5"/>
+          <path d="M20 9V4h-5"/>
+          <path d="M4 15v5h5"/>
+          <path d="M20 15v5h-5"/>
+          <path d="M8 12h8"/>
+        </svg>
+      </button>
     </div>
 
     <!-- ===== 分组长列表（分组只做视觉切分，不参与交互） ===== -->
@@ -64,6 +73,7 @@
     </div>
 
     <MobilePhoneLogin v-model:visible="showPhoneLogin" />
+    <MobileQrLogin v-model:visible="showQrScan" @need-login="showPhoneLogin = true" />
   </div>
 </template>
 
@@ -95,6 +105,7 @@ import { openSettings } from '@/composables/useSettingsOpener'
 import { lockAppIfPossible } from '@/composables/useLockApp'
 import { CAP } from '@/utils/platform'
 import MobilePhoneLogin from '@/components/pages/mobile/MobilePhoneLogin.vue'
+import MobileQrLogin from '@/components/pages/mobile/MobileQrLogin.vue'
 
 interface ProfileCell {
   key: string
@@ -130,7 +141,9 @@ const t = i18n.t
 
 // 移动端用 APP 内手机号登录向导代替桌面端 OAuth 跳转；桌面端此开关恒为 false
 const capPhoneLogin = computed(() => CAP.appPhoneLogin())
+const capQrScanLogin = computed(() => CAP.appQrScanLogin())
 const showPhoneLogin = ref(false)
+const showQrScan = ref(false)
 
 // ===== 账号信息 =====
 const isLoggedIn = computed(() => auth.state.status === 'authenticated')
