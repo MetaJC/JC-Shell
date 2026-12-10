@@ -239,5 +239,3 @@ void router.isReady().then(() => {
     document.documentElement.dataset.jcAppReady = 'true'
   })
 })
-
-window.setTimeout(() => jcDiag('t5000'), 5000)

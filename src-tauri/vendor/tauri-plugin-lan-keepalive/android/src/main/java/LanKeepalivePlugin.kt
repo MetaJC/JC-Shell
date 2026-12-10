@@ -26,6 +26,7 @@ import android.provider.Settings
 import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import android.media.MediaMetadataRetriever
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.util.Base64
@@ -1147,6 +1148,66 @@ class LanKeepalivePlugin(private val activity: Activity) : Plugin(activity) {
         } catch (e: Exception) {
             invoke.reject("保存到下载目录失败: ${e.message}")
         }
+    }
+
+    /**
+     * 把图片/视频写入系统相册（MediaStore.Images / MediaStore.Video），返回该条目的 content:// URI。
+     * Android 10+ 走分区存储，无需任何存储权限；9 及以下写公共相册目录后触发媒体扫描。
+     */
+    @Command
+    fun save_to_gallery(invoke: Invoke) {
+        try {
+            val args = invoke.parseArgs(SaveGalleryArgs::class.java)
+            val src = File(args.path)
+            if (!src.exists()) throw IllegalArgumentException("文件不存在: ${args.path}")
+            val displayName = args.name.ifBlank { src.name }
+            val mime = resolveMime(src, args.mime)
+            val uri = writePublicMedia(src, displayName, mime)
+            val result = JSObject()
+            result.put("path", uri.toString())
+            invoke.resolve(result)
+        } catch (e: Exception) {
+            invoke.reject("保存到相册失败: ${e.message}")
+        }
+    }
+
+    /** 把 src 写入公共相册目录（图片 Pictures/JC Shell、视频 Movies/JC Shell），返回公开 URI */
+    private fun writePublicMedia(src: File, displayName: String, mime: String): Uri {
+        val isVideo = mime.startsWith("video/")
+        val collection = if (isVideo) {
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+        } else {
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        }
+        val baseDir = if (isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES
+        val resolver = activity.contentResolver
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, "$baseDir/JC Shell")
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val target = resolver.insert(collection, values)
+                ?: throw IllegalStateException("无法创建相册条目")
+            try {
+                resolver.openOutputStream(target)?.use { out ->
+                    src.inputStream().use { it.copyTo(out) }
+                } ?: throw IllegalStateException("无法写入相册文件")
+            } catch (e: Exception) {
+                resolver.delete(target, null, null)
+                throw e
+            }
+            val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+            resolver.update(target, done, null, null)
+            return target
+        }
+        val dir = File(Environment.getExternalStoragePublicDirectory(baseDir), "JC Shell").apply { mkdirs() }
+        val dst = File(dir, displayName)
+        src.copyTo(dst, overwrite = true)
+        // 旧系统靠媒体扫描把文件登记进相册，否则文件管理器可见但相册不显示
+        MediaScannerConnection.scanFile(activity, arrayOf(dst.absolutePath), arrayOf(mime), null)
+        return Uri.fromFile(dst)
     }
 
     /**

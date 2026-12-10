@@ -1,6 +1,6 @@
 [package]
 name = "jc-shell"
-version = "0.3.3"
+version = "0.4.0"
 description = "JC Shell — 跨平台 SSH 终端 + AI 助手"
 authors = ["OpenJC"]
 homepage = "https://www.openjc.cc"

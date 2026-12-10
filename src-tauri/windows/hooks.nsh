@@ -26,6 +26,9 @@ Function ${FUNCTION}
   Pop $R0
   StrCmp $R0 0 jc${SUFFIX}_service_found
   StrCmp $R0 1060 jc${SUFFIX}_service_missing
+  ; 5 = 拒绝访问：说明已装的是 perMachine 系统版服务，而当前安装程序没有管理员权限。
+  ; 这种情况下后面的 sc stop/delete、taskkill 全部会失败，直接给出准确提示，不要空转重试。
+  StrCmp $R0 5 jc${SUFFIX}_access_denied
   DetailPrint "Warning: failed to query JCShellFileReceiver (exit $R0)."
   Goto jc${SUFFIX}_service_missing
 
@@ -77,7 +80,7 @@ jc${SUFFIX}_kill_loop:
 
 jc${SUFFIX}_process_failed:
   DetailPrint "ERROR: jc-lan-service.exe is still running (taskkill exit $R3, process check exit $R0)."
-  MessageBox MB_OK|MB_ICONSTOP "无法停止 JC Shell 文件接收进程，安装/卸载已中止。$\r$\n$\r$\n请关闭任务管理器中的 jc-lan-service.exe 后重试，并确认安装程序已获得管理员权限。"
+  MessageBox MB_OK|MB_ICONSTOP "无法停止 JC Shell 文件接收进程，安装/卸载已中止。$\r$\n$\r$\n请确认安装程序已获得管理员权限（右键「以管理员身份运行」），并在任务管理器中结束 jc-lan-service.exe 后重试。"
   SetErrorLevel 1
   Abort
 
@@ -116,6 +119,12 @@ jc${SUFFIX}_service_verified:
 jc${SUFFIX}_file_delete_failed:
   DetailPrint "ERROR: failed to delete $INSTDIR\binaries\jc-lan-service.exe."
   MessageBox MB_OK|MB_ICONSTOP "无法删除 JC Shell 文件接收程序，安装/卸载已中止。$\r$\n$\r$\n请确认没有其他程序占用该文件后重试。"
+  SetErrorLevel 1
+  Abort
+
+jc${SUFFIX}_access_denied:
+  DetailPrint "ERROR: access denied on JCShellFileReceiver. Administrator rights required."
+  MessageBox MB_OK|MB_ICONSTOP "需要管理员权限才能安装/卸载 JC Shell。$\r$\n$\r$\n系统里已存在「JC Shell 文件接收服务」（以 SYSTEM 身份运行），当前安装程序没有管理员权限，无法停止它。$\r$\n$\r$\n请对安装包右键选择「以管理员身份运行」后重试。"
   SetErrorLevel 1
   Abort
 

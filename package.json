@@ -1,7 +1,7 @@
 {
   "name": "jc-shell-community",
   "private": true,
-  "version": "0.3.3",
+  "version": "0.4.0",
   "author": "OpenJC",
   "homepage": "https://www.openjc.cc",
   "repository": "https://gitee.com/Open-JC/jc-shell",
