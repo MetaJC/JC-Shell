@@ -66,6 +66,7 @@ import { useDockStore } from '@/stores/dock'
 import LanSharePicker from '@/components/lan/LanSharePicker.vue'
 import { isAndroidWebview } from '@/utils/platform'
 import { installInputContextMenu } from '@/utils/inputContextMenu'
+import { ensureDesktopNotifyPermission } from '@/utils/desktopNotify'
 import { JC_SPLASH_LOGO } from '@/assets/logoDataUri'
 import {
   markNotificationAsked, notificationAskedBefore, refreshNotificationPermission,
@@ -237,10 +238,11 @@ onMounted(async () => {
   }).catch(() => null)
   void drainPendingDeepLinks()
   if (lan.isMobile) deepLinkTimer = window.setInterval(() => void drainPendingDeepLinks(), 1000)
-  // PC 端：系统通知权限只有 Web 层能问，切到后台也要收到互传消息 Toast，启动时申请一次。
-  // 移动端不走这条，交给下方原生授权（WebView 里的 Notification 是空壳，问了也白问）。
-  if (!lan.isMobile && typeof Notification !== 'undefined' && Notification.permission === 'default') {
-    void Notification.requestPermission()
+  // PC 端：走 Tauri 原生通知插件（macOS=通知中心 / Windows=Toast）。
+  // 首次调用会弹系统授权框，授权后 JC Shell 才会出现在「系统设置 → 通知」里，
+  // 也才允许在后台收消息时弹横幅；WebView 里的 Web Notification API 是空壳，不再使用。
+  if (!lan.isMobile) {
+    window.setTimeout(() => void ensureDesktopNotifyPermission(), 1500)
   }
   // 移动端：等开屏动画播完再弹系统通知授权框（权限框直接压动画上会很难看），
   // 不再先弹自家说明弹窗，第一次就是 Android 原生的「允许通知」框。

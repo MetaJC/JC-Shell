@@ -91,7 +91,7 @@
                                   "exceptionDomain":  "",
                                   "frameworks":  [],
                                   "providerShortName":  null,
-                                  "signingIdentity":  null,
+                                  "signingIdentity":  "-",
                                   "dmg":  {
                                               "windowSize":  {
                                                                 "width":  660,

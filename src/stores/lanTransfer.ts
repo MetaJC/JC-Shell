@@ -29,6 +29,7 @@ import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { invoke } from '@/api'
 import { isAndroidWebview, isMobileWebview } from '@/utils/platform'
 import { startTaskbarAlert, startTrayFlash, stopTaskbarAlertOnFocus } from '@/utils/taskbarAttention'
+import { sendDesktopNotification } from '@/utils/desktopNotify'
 import { useDockStore } from '@/stores/dock'
 import { useUnreadStore } from '@/stores/unread'
 import { useSettingsStore } from '@/stores/settings'
@@ -341,6 +342,8 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
   let persistedTimer: number | null = null
   const persistedMessageIds = new Set<string>()
   let persistTimer: ReturnType<typeof setTimeout> | null = null
+  /** 首次从 DB 同步只入库不提醒，避免启动时把历史未读全部弹成系统通知 */
+  let persistenceSyncPrimed = false
   const countedUnreadMessageIds = new Set<string>()
   const pendingForegroundReadIds = new Set<string>()
   /** 已自动落到公共下载目录的入站文件，避免重复保存 */
@@ -661,8 +664,12 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
     }, 200)
   }
 
-  /** GUI 运行期间只更新角标和托盘闪烁，系统通知统一由离线通知器负责。 */
-  function alertIncoming() {
+  /**
+   * 后台来信提醒：窗口不在前台时同时做「Dock 跳动 + 托盘闪烁 + 系统横幅」。
+   * 系统横幅走原生通知插件（macOS 上是通知中心，需用户在系统设置里允许 JC Shell）；
+   * 只有在通知授权通过后才会真正弹出，未授权时退回原来的闪烁提醒。
+   */
+  function alertIncoming(notice?: { title: string; body: string }) {
     try {
       if (isMobileWebview()) return
       const win = getCurrentWebviewWindow()
@@ -670,6 +677,7 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
       if (document.hidden || !document.hasFocus()) {
         startTaskbarAlert()
         startTrayFlash()
+        if (notice) void sendDesktopNotification(notice.title, notice.body)
       }
     } catch { /* ignore */ }
   }
@@ -722,6 +730,7 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
           timestamp: r.timestamp,
         })
       }
+      persistenceSyncPrimed = true
       restoreUnreadFromRows(rows)
       if (!isMobileWebview() && dock.activePage === 'lanTransfer' && document.visibilityState === 'visible') {
         markAllSessionsRead()
@@ -795,6 +804,14 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
           pendingForegroundReadIds.delete(r.id)
         } else if (r.direction === 'in' && !r.read) {
           accountIncomingUnread(r.id, r.sessionKey)
+          // 常驻服务收到消息时会写共享 DB，GUI 这里只能通过轮询发现新消息，
+          // 所以窗口不在前台时要补一条系统通知（否则只有 Dock 跳动，没有横幅）。
+          if (persistenceSyncPrimed) {
+            alertIncoming({
+              title: `${r.peerName || '对方'} 发来${r.kind === 'file' ? '文件' : '消息'}`,
+              body: r.kind === 'file' ? (file?.name || '文件') : (r.text || ''),
+            })
+          }
         }
       }
       restoreUnreadFromRows(rows)
@@ -1065,7 +1082,7 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
         if (t.direction === 'in') {
           accountIncomingUnread(t.id, t.sessionKey || resolveSessionKey(t.peerName, t.peerId))
         }
-        alertIncoming()
+        alertIncoming({ title: `${t.peerName || '对方'} 发来文件`, body: t.name })
       }),
       safe<LanTransfer>('lan-paused', (t) => patchTransfer(t.id, { status: t.status })),
       safe<LanTransfer>('lan-resumed', (t) => patchTransfer(t.id, { status: t.status })),
@@ -1104,7 +1121,7 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
           })
         }
         accountIncomingUnread(m.id, sessionKey)
-        alertIncoming()
+        alertIncoming({ title: `${m.peerName || '对方'} 发来消息`, body: m.text })
       }),
     ])
   }

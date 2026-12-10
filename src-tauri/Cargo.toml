@@ -151,6 +151,12 @@ windows-core = "0.62"
 # keyring v3 必须显式启用 Windows 原生凭据管理器后端，否则会静默回退到内存 mock。
 keyring = { version = "3", features = ["windows-native"] }
 
+[target.'cfg(target_os="macos")'.dependencies]
+block2 = "0.6"
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-user-notifications = "0.3"
+
 # ===== 移动端编译修补（iOS 专属，桌面/安卓零影响） =====
 # russh-cryptovec 0.50.2 的 unix.rs 仅特判了 macos，把 iOS 错误归入 glibc 的
 # `__errno_location`（Apple 平台不存在），导致 iOS 交叉编译失败。这里用本地 vendor

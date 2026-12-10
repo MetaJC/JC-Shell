@@ -1140,6 +1140,7 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
             commands::is_lan_host_mode, commands::lan_image_data, commands::lan_open_with,
             commands::lan_play_video, commands::lan_play_video_in_app,
             commands::lan_diag, commands::lan_probe,
+            commands::system_notify_request_permission, commands::system_notify_show,
             ]);
             // ===== 外部扩展点 2：命令分发 =====
             // pro_ 前缀 → 外部扩展处理器；其余命令 → 社区版命令表（行为不变）
