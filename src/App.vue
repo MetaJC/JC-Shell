@@ -24,8 +24,9 @@
         <div class="jc-splash__glow" aria-hidden="true"></div>
         <div class="jc-splash__ring jc-splash__ring--a" aria-hidden="true"></div>
         <div class="jc-splash__ring jc-splash__ring--b" aria-hidden="true"></div>
+        <!-- LOGO 双通路：CSS ::after 画 base64 背景（兜底），img 直接吃 data URI 字符串常量 -->
         <div class="jc-splash__logo-wrap">
-          <img class="jc-splash__logo" src="@/assets/logo.png" alt="JC Shell" />
+          <img class="jc-splash__logo" :src="JC_SPLASH_LOGO" alt="JC Shell" />
         </div>
       </div>
       <div class="jc-splash__brand">
@@ -55,7 +56,7 @@
  * 作者：JC
  */
 import { defineAsyncComponent, onMounted, onBeforeUnmount, ref } from 'vue'
-import { ElMessage, ElNotification } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import { invoke, isTauriEnv } from '@/api'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWindow } from '@tauri-apps/api/window'
@@ -65,6 +66,11 @@ import { useDockStore } from '@/stores/dock'
 import LanSharePicker from '@/components/lan/LanSharePicker.vue'
 import { isAndroidWebview } from '@/utils/platform'
 import { installInputContextMenu } from '@/utils/inputContextMenu'
+import { JC_SPLASH_LOGO } from '@/assets/logoDataUri'
+import {
+  markNotificationAsked, notificationAskedBefore, refreshNotificationPermission,
+  requestNotificationPermissionOnly,
+} from '@/composables/useNotificationPermission'
 
 const dock = useDockStore()
 const isMainWindow = (() => {
@@ -77,53 +83,19 @@ let unlistenDeepLink: UnlistenFn | null = null
 let deepLinkTimer: number | null = null
 let drainingDeepLinks = false
 let drainRequested = false
-let notificationWarning: ReturnType<typeof ElNotification> | null = null
-let notificationWarningShown = false
-let openDndSettings = false
-
-function closeNotificationWarning() {
-  notificationWarning?.close()
-  notificationWarning = null
-}
-
-async function checkMobileNotificationStatus() {
+/**
+ * 移动端通知：首次安装启动就直接弹系统授权框，不再先弹自家说明弹窗。
+ * 只主动申请一次（系统权限框被永久拒绝后再调也是立刻返回，没意义），
+ * 之后想开会从「我的 → 通知」或互传页顶部提示条去开启。
+ */
+async function setupMobileNotifications() {
   if (!lan.isMobile) return
-  const status = await invoke<{
-    permissionGranted: boolean
-    channelImportance: number
-    dndActive: boolean
-  } | null>('lan_notification_status').catch(() => null)
-  if (!status) return
-  openDndSettings = status.dndActive
-  const permissionBlocked = !status.permissionGranted
-  const title = permissionBlocked ? '通知权限未开启' : '系统通知被限制'
-  const message = permissionBlocked
-    ? '系统通知权限未开启，无法弹出消息横幅、响铃或角标。点此检查并允许通知。'
-    : status.dndActive
-      ? '手机当前处于静音或勿扰模式，可以收到消息，但不会弹出横幅或响铃。点此检查通知设置。'
-      : status.channelImportance < 4
-        ? '“本地互传消息”通知通道已被关闭或降级。点此重新开启横幅、声音和振动。'
-        : ''
-  if (!message) {
-    closeNotificationWarning()
-    return
-  }
-  // 权限提醒每次软件启动只打扰一次，且自动消失，不再常驻占屏。
-  if (notificationWarningShown) return
-  notificationWarningShown = true
-  closeNotificationWarning()
-  notificationWarning = ElNotification({
-    title,
-    message,
-    type: 'warning',
-    duration: 8000,
-    position: 'top-right',
-    customClass: 'jc-mobile-notification-warning',
-    onClick: () => {
-      closeNotificationWarning()
-      void invoke('lan_open_notification_settings', { dnd: openDndSettings }).catch(() => null)
-    },
-  })
+  const granted = await refreshNotificationPermission()
+  if (granted === true) return
+  if (notificationAskedBefore()) return
+  markNotificationAsked()
+  await requestNotificationPermissionOnly()
+  await refreshNotificationPermission()
 }
 
 async function drainPendingDeepLinks() {
@@ -265,14 +237,15 @@ onMounted(async () => {
   }).catch(() => null)
   void drainPendingDeepLinks()
   if (lan.isMobile) deepLinkTimer = window.setInterval(() => void drainPendingDeepLinks(), 1000)
-  // 系统通知权限：PC 切到后台也要收到互传消息 Toast，移动端同理，
-  // 因此不再限定平台，一律在启动时申请（用户拒绝后不再反复弹权限框）。
-  if (typeof Notification !== 'undefined' && Notification.permission === 'default') {
+  // PC 端：系统通知权限只有 Web 层能问，切到后台也要收到互传消息 Toast，启动时申请一次。
+  // 移动端不走这条，交给下方原生授权（WebView 里的 Notification 是空壳，问了也白问）。
+  if (!lan.isMobile && typeof Notification !== 'undefined' && Notification.permission === 'default') {
     void Notification.requestPermission()
   }
-  // 移动端：首次进入时先说明用途再弹系统授权框（通知/后台保活所需）
+  // 移动端：等开屏动画播完再弹系统通知授权框（权限框直接压动画上会很难看），
+  // 不再先弹自家说明弹窗，第一次就是 Android 原生的「允许通知」框。
   if (lan.isMobile) {
-    void checkMobileNotificationStatus()
+    window.setTimeout(() => void setupMobileNotifications(), 1800)
     void acquireWakeLock()
     document.addEventListener('visibilitychange', onVisibility)
   }
@@ -290,7 +263,7 @@ function onVisibility() {
       void invoke('lan_restore_webview_bg').catch(() => { /* 非移动端忽略 */ })
     }
     void acquireWakeLock()
-    void checkMobileNotificationStatus()
+    void setupMobileNotifications()
   }
 }
 onBeforeUnmount(() => {
@@ -299,7 +272,7 @@ onBeforeUnmount(() => {
   unlistenReveal?.(); unlistenPending?.(); unlistenDeepLink?.()
   lan.dispose()
   releaseWakeLock()
-  closeNotificationWarning()
+
   document.removeEventListener('visibilitychange', onVisibility)
 })
 </script>

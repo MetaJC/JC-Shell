@@ -40,6 +40,10 @@
     <intent>
       <action android:name="android.intent.action.OPEN_DOCUMENT_TREE" />
     </intent>
+    <!-- 拍照发送：Android 11+ 缺少这条会让 resolveActivity/keyQueryIntentActivities 返回空 -->
+    <intent>
+      <action android:name="android.media.action.IMAGE_CAPTURE" />
+    </intent>
   </queries>
   <application android:usesCleartextTraffic="true">
     <activity

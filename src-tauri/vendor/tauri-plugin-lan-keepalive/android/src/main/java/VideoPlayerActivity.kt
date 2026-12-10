@@ -29,6 +29,8 @@ import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import android.widget.VideoView
+import androidx.core.content.FileProvider
+import java.io.File
 
 /**
  * 应用内视频预览：系统 MediaPlayer/VideoView 解码，界面属于 JC Shell 自身。
@@ -50,6 +52,8 @@ class VideoPlayerActivity : Activity() {
     private var controlsPanel: View? = null
     private var controlsActionRow: LinearLayout? = null
     private var rotateBtn: View? = null
+    /** 横竖屏按钮上的"全屏显示"文字：横屏时隐藏，只留图标 */
+    private var rotateLabel: TextView? = null
     private var stageRoot: View? = null
     private var centerIndicator: ImageView? = null
     private var timeText: TextView? = null
@@ -160,7 +164,7 @@ class VideoPlayerActivity : Activity() {
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { marginStart = dp(6) }
-        })
+        }.also { rotateLabel = it })
         root.addView(rotateControl)
         rotateBtn = rotateControl
         stageRoot = root
@@ -326,7 +330,9 @@ class VideoPlayerActivity : Activity() {
         }
         val videoBottom = (ch - displayHeight) / 2 + displayHeight
         // FrameLayout 的 bottomMargin 从容器底部算起：按钮顶边 = ch - margin - 按钮高度。
-        val bottom = (ch - videoBottom - btnSize).coerceAtLeast(0)
+        // 再减一个 5px 的呼吸间距，按钮不贴死在画面底边上。
+        val gap = dp(5)
+        val bottom = (ch - videoBottom - btnSize - gap).coerceAtLeast(0)
         val lp = btn.layoutParams as? FrameLayout.LayoutParams ?: return
         if (lp.bottomMargin != bottom) {
             lp.bottomMargin = bottom
@@ -374,17 +380,27 @@ class VideoPlayerActivity : Activity() {
 
     /** 竖屏时按钮浮在画面下方居中；横屏时并入右下角操作行最右侧。 */
     private fun applyRotatePlacement() {
-        val rotate = rotateBtn ?: return
+        val rotate = rotateBtn as? LinearLayout ?: return
         val root = stageRoot as? ViewGroup ?: return
         val row = controlsActionRow ?: return
         (rotate.parent as? ViewGroup)?.removeView(rotate)
+        val bg = rotate.background as? GradientDrawable
         if (rotated) {
-            rotate.layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(36)
-            ).apply { marginStart = dp(6) }
+            // 横屏时并进右下角操作行：只留图标，去掉"全屏显示"文字，收成 36dp 圆钮
+            rotateLabel?.visibility = View.GONE
+            rotate.gravity = Gravity.CENTER
+            rotate.setPadding(dp(8), dp(4), dp(8), dp(4))
+            bg?.cornerRadius = dp(18).toFloat()
+            rotate.layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)).apply {
+                marginStart = dp(6)
+            }
             row.addView(rotate)
         } else {
+            // 竖屏：恢复"图标 + 全屏显示"的胶囊样式，并回到画面下方居中
+            rotateLabel?.visibility = View.VISIBLE
+            rotate.gravity = Gravity.CENTER_VERTICAL
+            rotate.setPadding(dp(12), dp(6), dp(12), dp(6))
+            bg?.cornerRadius = dp(18).toFloat()
             rotate.layoutParams = FrameLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 dp(36),
@@ -431,13 +447,31 @@ class VideoPlayerActivity : Activity() {
         }
     }
 
+    /**
+     * 分享用的 URI。
+     *
+     * 接收到的视频是应用私有目录下的普通文件，播放器拿到的就是 file://。
+     * Android 7 起 file:// 一旦离开本进程就会抛 FileUriExposedException
+     * （"exposed beyond app through ClipData.Item.getUri()"），所以必须先
+     * 经 FileProvider 换成 content:// 再交出去。
+     */
+    private fun shareableUri(): Uri {
+        if (sourceUri.scheme != "file") return sourceUri
+        val path = sourceUri.path ?: return sourceUri
+        return FileProvider.getUriForFile(this, "$packageName.fileprovider", File(path))
+    }
+
     /** 拉起系统分享面板，把视频 content URI 发给其他应用。 */
     private fun shareVideo() {
         try {
+            val shareUri = shareableUri()
+            val mime = contentResolver.getType(shareUri) ?: "video/*"
             val send = Intent(Intent.ACTION_SEND).apply {
-                type = "video/mp4"
-                putExtra(Intent.EXTRA_STREAM, sourceUri)
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, shareUri)
                 putExtra(Intent.EXTRA_SUBJECT, sourceName)
+                // Android 4.1+ 的 URI 授权实际看 ClipData，缺这行部分目标应用会拿到不可读的 URI
+                clipData = android.content.ClipData.newRawUri(sourceName, shareUri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             val targets = try {
@@ -445,7 +479,7 @@ class VideoPlayerActivity : Activity() {
             } catch (_: Exception) { emptyList() }
             for (info in targets) {
                 grantUriPermission(
-                    info.activityInfo.packageName, sourceUri,
+                    info.activityInfo.packageName, shareUri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION
                 )
             }

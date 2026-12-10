@@ -61,6 +61,8 @@ class QrScannerActivity : AppCompatActivity() {
         setContentView(FrameLayout(this).apply {
             setBackgroundColor(0xFF0D121A.toInt())
             addView(previewView, FrameLayout.LayoutParams(-1, -1))
+            // 取景框 + 扫描线：盖在相机画面上，给用户明确的「往这儿扫」的引导
+            addView(QrScanOverlay(this@QrScannerActivity), FrameLayout.LayoutParams(-1, -1))
             addView(hint, FrameLayout.LayoutParams(-1, dp(56), Gravity.TOP))
             addView(cancel, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
                 bottomMargin = dp(32)

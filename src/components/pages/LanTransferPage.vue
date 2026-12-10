@@ -115,8 +115,20 @@
       </el-dropdown>
     </header>
 
-    <!-- 顶部：本机信息（桌面端） -->
-    <header v-else class="wx-topbar">
+    <!-- 通知未开启：发过消息后提示一次，避免用户以为对方不回 -->
+    <div v-if="showNotifTip" class="wx-notif-tip" data-swipe-ignore>
+      <svg class="wx-notif-tip__icon" viewBox="0 0 24 24" width="15" height="15" fill="none"
+        stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
+        <path d="M13.7 21a2 2 0 0 1-3.4 0" />
+      </svg>
+      <span class="wx-notif-tip__text">您尚未开启消息通知，可能无法及时收到消息</span>
+      <button type="button" class="wx-notif-tip__btn" @click="onEnableNotification">开启通知</button>
+      <button type="button" class="wx-notif-tip__close" aria-label="关闭提示" @click="notifTipClosed = true">&times;</button>
+    </div>
+
+    <!-- 顶部：本机信息（仅桌面端；移动端已有 wx-mtop 顶栏，这行是多余的） -->
+    <header v-else-if="!store.isMobile" class="wx-topbar">
       <div class="wx-topbar-left">
         <span class="wx-brand">本地互传</span>
         <span class="wx-brand-sub">局域网直连 · 不经服务器</span>
@@ -326,7 +338,7 @@
 
     <!-- 文件 / 图库 / 相机 选择器（移动端浏览器 input 即可拉起系统图库与相机） -->
     <input ref="fileInput" type="file" multiple style="display:none" @change="onFilesPicked" />
-    <input ref="imageInput" type="file" accept="image/*" multiple style="display:none" @change="onImagesPicked" />
+    <input ref="imageInput" type="file" accept="image/*,video/*" multiple style="display:none" @change="onImagesPicked" />
     <input ref="cameraInput" type="file" accept="image/*" capture="environment" style="display:none" @change="onImagesPicked" />
     <!-- 图片沉浸式预览：全屏仅图片本身，点击任意处关闭，右键/长按呼出菜单 -->
     <teleport to="body">
@@ -459,11 +471,39 @@ import { registerOverlayBack } from '@/utils/mobileBack'
 import { useDockStore, MOBILE_DEFAULT_DOCK_PAGE } from '@/stores/dock'
 import { useUnreadStore } from '@/stores/unread'
 import { useLanTransferStore, isDeviceOnline, type LanDevice, type LanMessage, type LanTransfer } from '@/stores/lanTransfer'
+import {
+  granted as notifGranted,
+  refreshNotificationPermission,
+  requestNotificationAccess,
+  sendObserved as notifSendObserved,
+} from '@/composables/useNotificationPermission'
 
 const store = useLanTransferStore()
 const dockStore = useDockStore()
 const unread = useUnreadStore()
 const draft = ref('')
+
+/**
+ * 通知未开启提醒：
+ * 本轮发过任意消息 + 系统通知不可用 → 顶部提示条。用户可手动关掉，关掉后本次运行不再打扰。
+ */
+const notifTipClosed = ref(false)
+const showNotifTip = computed(() => (
+  store.isMobile
+  && notifSendObserved.value
+  && notifGranted.value === false
+  && !notifTipClosed.value
+))
+
+async function onEnableNotification(): Promise<void> {
+  const ok = await requestNotificationAccess()
+  if (ok) {
+    notifTipClosed.value = true
+    ElMessage.success('已开启消息通知')
+  }
+}
+
+onMounted(() => { if (store.isMobile) void refreshNotificationPermission() })
 
 /** 设备未读的会话 key：设备 id、安装 id 与「name:设备名」三种归档都统计 */
 function deviceKeys(d: LanDevice): string[] {
@@ -1097,7 +1137,8 @@ async function onPickImages() {
     let images: GalleryImage[] = []
     try {
       // 超时兜底：原生回调丢失时不能让 UI 永久停在「正在选择」。
-      images = await invoke<GalleryImage[]>('lan_pick_gallery_images', {}, { timeoutMs: 120000 }) || []
+      // includeVideo：相册里同时显示图片与视频，选中视频直接走同一条发送链路。
+      images = await invoke<GalleryImage[]>('lan_pick_gallery_images', { includeVideo: true }, { timeoutMs: 120000 }) || []
     } catch (e: any) {
       const msg = String(e?.message || e)
       // 用户在系统相册里取消，不应再退回文件选择器
@@ -1110,7 +1151,7 @@ async function onPickImages() {
     }
     if (!images.length) {
       if (nativeOnly) {
-        ElMessage.error('系统相册未返回图片')
+        ElMessage.error('系统相册未返回图片或视频')
         return
       }
       imageInput.value?.click()
@@ -1118,7 +1159,7 @@ async function onPickImages() {
     }
     const device = store.activeDevice
     if (!device) return
-    ElMessage.info(`正在读取 ${images.length} 张图片…`)
+    ElMessage.info(`正在读取 ${images.length} 个文件…`)
     // 逐张 await 会让「已开始发送」迟迟不出现：首图若在等对方握手/探测，后面的图
     // 全被串行阻塞，用户看到的就是「点了没反应、像卡住」。这里限制并发 3 张，
     // 走路径直连（原生已把图片落到 cacheDir，不经过 base64 IPC）。
@@ -1140,19 +1181,47 @@ async function onPickImages() {
       }
     })
     await Promise.all(workers)
-    if (failures.length) ElMessage.error(`${failures.length} 张图片发送失败：${failures[0]}`)
-    else ElMessage.success(`已开始发送 ${images.length} 张图片`)
+    if (failures.length) ElMessage.error(`${failures.length} 个文件发送失败：${failures[0]}`)
+    else ElMessage.success(`已开始发送 ${images.length} 个文件`)
   } finally {
     pickingImages = false
   }
 }
 
-/** 拍照：先申请相机权限，再调起系统相机 */
+/** 拍照：申请相机权限后走原生 ACTION_IMAGE_CAPTURE */
+let takingPhoto = false
 async function onTakePhoto() {
-  if (!store.isMobile) return
-  const ok = await ensurePermission('camera')
-  if (!ok) return
-  cameraInput.value?.click()
+  if (!store.isMobile) {
+    cameraInput.value?.click()
+    return
+  }
+  // 原生相机是 ActivityResult 单槽，重复点击会让前一个 Promise 永久挂起
+  if (takingPhoto) return
+  takingPhoto = true
+  try {
+    const ok = await ensurePermission('camera')
+    if (!ok) return
+    const device = store.activeDevice
+    if (!device) {
+      ElMessage.warning('请先选择接收设备')
+      return
+    }
+    // WebView 的 <input capture> 在 Android 上会被忽略、只弹相册，必须走原生相机
+    const shot = await invoke<{ name: string; path: string }>(
+      'lan_capture_photo', {}, { timeoutMs: 180000 },
+    )
+    if (!shot?.path) {
+      ElMessage.error('拍照未返回图片')
+      return
+    }
+    await store.sendFile(device, shot.path)
+    ElMessage.success('已开始发送照片')
+  } catch (e: any) {
+    const msg = String(e?.message || e)
+    if (!msg.includes('cancel')) ElMessage.error(`拍照失败：${msg}`)
+  } finally {
+    takingPhoto = false
+  }
 }
 async function onImagesPicked(e: Event) {
   const input = e.target as HTMLInputElement
@@ -1162,9 +1231,15 @@ async function onImagesPicked(e: Event) {
   const device = store.activeDevice
   if (!device) return
   for (const f of files) {
+    // 这条是桌面端回退路径（File 对象没有本地路径，只能整块读进内存），
+    // 视频动辄几百 MB，超限直接引导走「发送文件」而不是把界面拖死
+    if (f.size > 200 * 1024 * 1024) {
+      ElMessage.error(`${f.name} 超过 200MB，请用「发送文件」选择`)
+      continue
+    }
     try { await store.sendFileBytes(device, f) } catch { /* 错误由 store.errorMsg 统一展示 */ }
   }
-  ElMessage.success(`已开始发送 ${files.length} 张图片`)
+  ElMessage.success(`已开始发送 ${files.length} 个文件`)
 }
 
 // ---- 消息记录：进入独立页面 ----
@@ -2433,6 +2508,42 @@ html body .wx-alert .el-alert__icon { color: #0e8f82 !important; }
 .wx-mtop-meta { display: flex; flex-direction: column; align-items: center; font-size: 11px; line-height: 14px; color: var(--jc-text-muted); }
 .wx-mtop-ip, .wx-mtop-os { max-width: min(52vw, 260px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wx-pull { text-align: center; font-size: 12px; color: var(--jc-text-muted); padding: 8px 0 2px; flex-shrink: 0; }
+/* 未开启通知的顶部提示：琥珀色，和错误提示区分开，单行不换行 */
+.wx-notif-tip {
+  display: flex; align-items: center; gap: 6px;
+  margin: 8px 10px 0; padding: 7px 8px 7px 10px;
+  border: 1px solid rgba(230, 162, 60, .38);
+  border-radius: 8px;
+  background: rgba(230, 162, 60, .12);
+  color: #e6a23c;
+  font-size: 12px;
+  line-height: 17px;
+  flex-shrink: 0;
+}
+.wx-notif-tip__icon { flex-shrink: 0; }
+.wx-notif-tip__text { flex: 1; min-width: 0; color: var(--jc-text); }
+.wx-notif-tip__btn {
+  flex-shrink: 0;
+  border: 1px solid rgba(230, 162, 60, .55);
+  background: rgba(230, 162, 60, .18);
+  color: #e6a23c;
+  font-size: 12px;
+  line-height: 1;
+  padding: 5px 9px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.wx-notif-tip__btn:active { opacity: .72; }
+.wx-notif-tip__close {
+  flex-shrink: 0;
+  width: 20px; height: 20px;
+  border: 0; background: transparent;
+  color: var(--jc-text-muted);
+  font-size: 16px; line-height: 1;
+  display: inline-flex; align-items: center; justify-content: center;
+  cursor: pointer;
+}
 .wx-topbar-left { display: flex; align-items: baseline; gap: 10px; }
 .wx-brand { font-size: 16px; font-weight: 600; }
 .wx-brand-sub { font-size: 11px; color: var(--jc-text-muted); }

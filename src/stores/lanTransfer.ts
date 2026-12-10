@@ -32,6 +32,7 @@ import { startTaskbarAlert, startTrayFlash, stopTaskbarAlertOnFocus } from '@/ut
 import { useDockStore } from '@/stores/dock'
 import { useUnreadStore } from '@/stores/unread'
 import { useSettingsStore } from '@/stores/settings'
+import { noteOutgoingSend } from '@/composables/useNotificationPermission'
 
 export interface LanDevice {
   id: string
@@ -1145,6 +1146,8 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
 
   /** 发送文本（本地立即入会话，Rust 直连对端） */
   async function sendText(device: LanDevice, text: string) {
+    // 发出任意一条消息都要让互传页知道：没开通知的话要提醒用户（见页面顶部提示条）
+    noteOutgoingSend()
     loading.value = true
     errorMsg.value = ''
     try {
@@ -1219,6 +1222,7 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
   }
 
   async function sendFile(device: LanDevice, path: string, size = 0) {
+    noteOutgoingSend()
     loading.value = true
     errorMsg.value = ''
     const name = path.split(/[\\/]/).pop() || 'file'
@@ -1251,6 +1255,7 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
 
   /** 移动端：选中的 File 读成 base64 后交给 Rust 直连发送 */
   async function sendFileBytes(device: LanDevice, file: File) {
+    noteOutgoingSend()
     loading.value = true
     errorMsg.value = ''
     // 相机/文件选择器拿到的是原始 File，大图直接 base64 会让 WebView IPC 卡顿；先降采样。

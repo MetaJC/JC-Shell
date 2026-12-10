@@ -1,6 +1,6 @@
 <template>
   <Teleport to="body">
-    <div v-if="visible" class="m-qrscan" :class="{ 'm-qrscan--blocked': isBlocked }">
+    <div v-if="visible" class="m-qrscan" :class="{ 'm-qrscan--blocked': isBlocked, 'm-qrscan--opaque': isOpaque }">
       <!-- 顶部标题栏 -->
       <div class="m-qrscan__top">
         <button class="m-qrscan__back" @click="closePage">‹</button>
@@ -24,7 +24,7 @@
               <span class="m-qrscan__corner tr"></span>
               <span class="m-qrscan__corner bl"></span>
               <span class="m-qrscan__corner br"></span>
-              <div v-if="phase === 'scanning'" class="m-qrscan__laser"></div>
+              <div v-if="phase === 'scanning' || phase === 'detected'" class="m-qrscan__laser"></div>
               <div v-if="phase === 'success'" class="m-qrscan__ok">✓</div>
             </div>
           </div>
@@ -88,6 +88,11 @@ const phase = ref<Phase>('permission')
 const errorMsg = ref('')
 /** 没有相机画面可透出的状态：整块底板不透明，避免页面看起来卡死 */
 const isBlocked = computed(() => phase.value === 'permission' || phase.value === 'permissionDenied' || phase.value === 'error')
+/**
+ * 相机已收工、但浮层还在（已识别 / 登录成功）：取景洞后没有相机画面了，
+ * 必须把洞填成实色，否则会把下层页面（设置菜单）透出来。
+ */
+const isOpaque = computed(() => phase.value === 'detected' || phase.value === 'success')
 const tipText = computed(() => {
   switch (phase.value) {
     case 'permission': return t('qrScan.permissionRequesting')
@@ -290,6 +295,7 @@ async function startScan() {
     }
     await invoke('qr_confirm', { ticket })
     phase.value = 'success'
+    hapticSuccess()
     successTimer = setTimeout(() => closePage(), 1300)
   } catch (e: any) {
     clearWatchdog()
@@ -315,6 +321,19 @@ async function startScan() {
     setTransparent(false)
     void restoreWebViewBg()
   }
+}
+
+/**
+ * 登录成功瞬间的触感反馈（短震一下）。
+ * Android WebView 的 navigator.vibrate 依赖 android.permission.VIBRATE，
+ * 缺权限时调用会静默失败（不报错也不震），所以权限已写进 AndroidManifest。
+ */
+function hapticSuccess() {
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(40)
+    }
+  } catch { /* 不支持 / 无权限 / 用户关闭触感：静默忽略 */ }
 }
 
 /** 原生扫码会把 WebView 背景设成透明；结束后必须还原，否则任何一帧不绘制就是整屏黑 */

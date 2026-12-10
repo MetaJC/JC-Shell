@@ -125,14 +125,10 @@ impl OAuthClient {
         let body = serde_json::json!({ "ticket": ticket, "clientId": cfg.client_id });
         let path = "/api/openjc/client/auth/qr/confirm";
         let url = format!("{}{}", cfg.server_base_url.trim_end_matches('/'), path);
-        let resp = self
-            .http()
-            .post(&url)
-            .bearer_auth(&access)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| AppError::Internal(format!("HTTP 请求失败: {e}")))?;
+        let resp = crate::common::http::send_with_retry(|| {
+            self.http().post(&url).bearer_auth(&access).json(&body).send()
+        })
+        .await?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {

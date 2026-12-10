@@ -91,11 +91,11 @@
  *  2. 依赖桌面独立窗口的入口（个人中心 / 邀请得积分）用 CAP.multiWindow() 门控 ——
  *     Tauri Android 上所有窗口同处一个 Activity 视图栈，独立窗口会永久盖住主窗口。
  */
-import { computed, defineComponent, h, ref, markRaw, watch, type Component } from 'vue'
+import { computed, defineComponent, h, onActivated, onMounted, ref, markRaw, watch, type Component } from 'vue'
 import { invoke } from '@/api'
-import { ElMessageBox } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  ArrowRight, Brush, InfoFilled, Lock, Monitor, Refresh, Setting, User, UserFilled,
+  ArrowRight, Bell, Brush, InfoFilled, Lock, Monitor, Refresh, Setting, User, UserFilled,
 } from '@element-plus/icons-vue'
 import { useAuthStore } from '@/stores/auth'
 import { useAppStore, type ThemeMode } from '@/stores/app'
@@ -103,6 +103,9 @@ import { useI18nStore, type Locale } from '@/stores/i18n'
 import { useUpdateStore } from '@/stores/update'
 import { openSettings } from '@/composables/useSettingsOpener'
 import { lockAppIfPossible } from '@/composables/useLockApp'
+import {
+  openNotificationSettings, refreshNotificationPermission, requestNotificationAccess,
+} from '@/composables/useNotificationPermission'
 import { CAP } from '@/utils/platform'
 import MobilePhoneLogin from '@/components/pages/mobile/MobilePhoneLogin.vue'
 import MobileQrLogin from '@/components/pages/mobile/MobileQrLogin.vue'
@@ -219,6 +222,34 @@ function openProfile(): void {
   void invoke('open_profile')
 }
 
+// ===== 通知设置 =====
+/** 系统通知是否可用；null = 还没探测到（此时不显示「未开启」，避免误报） */
+const notifGranted = ref<boolean | null>(null)
+const notifLabel = computed(() => (notifGranted.value === null
+  ? ''
+  : notifGranted.value ? t('profile.notify.on') : t('profile.notify.off')))
+
+async function refreshNotif(): Promise<void> {
+  notifGranted.value = await refreshNotificationPermission()
+}
+
+/**
+ * 未开启 → 先弹系统授权框（Android 13+ 的权限页），仍被拒就跳系统通知设置；
+ * 已开启 → 直接进系统通知设置，方便用户改通道或关掉。
+ */
+async function onNotifyCell(): Promise<void> {
+  if (notifGranted.value === true) {
+    await openNotificationSettings()
+    return
+  }
+  const ok = await requestNotificationAccess()
+  notifGranted.value = ok ? true : await refreshNotificationPermission()
+  if (ok) ElMessage.success(t('profile.notify.enabled'))
+}
+
+onMounted(() => { void refreshNotif() })
+onActivated(() => { void refreshNotif() })
+
 const groups = computed<ProfileGroup[]>(() => {
   const appGroup: ProfileGroup = {
     title: t('profile.group.app'),
@@ -235,6 +266,19 @@ const groups = computed<ProfileGroup[]>(() => {
       { key: 'hosts', label: t('settings.menu.host'), icon: markRaw(Monitor), onClick: () => void openSettings('host') },
     ],
   }
+  // 通知：放在「应用」和「系统」之间（按用户要求的分组顺序）
+  const notifyGroup: ProfileGroup = {
+    title: t('profile.group.notify'),
+    cells: [
+      {
+        key: 'notify',
+        label: t('profile.notify.allow'),
+        icon: markRaw(Bell),
+        value: notifLabel.value,
+        onClick: () => void onNotifyCell(),
+      },
+    ],
+  }
   const systemGroup: ProfileGroup = {
     title: t('profile.group.system'),
     cells: [
@@ -249,7 +293,7 @@ const groups = computed<ProfileGroup[]>(() => {
       key: 'profile-window', label: t('user.menu.profile'), icon: markRaw(UserFilled), onClick: openProfile,
     })
   }
-  return [accountGroup, appGroup, systemGroup]
+  return [accountGroup, appGroup, notifyGroup, systemGroup]
 })
 
 // 登录态变化就刷新积分（immediate 覆盖首次进入本页的情况）

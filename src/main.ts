@@ -28,6 +28,8 @@ import './style.css'
 import '@xterm/xterm/css/xterm.css'
 // 移动端布局覆盖（全部规则以 html.jc-platform-mobile 为前缀，桌面端零命中）
 import './styles/mobile.css'
+// 启动页 LOGO（base64 内联，不依赖资源请求）
+import './styles/splash-logo.css'
 import { detectNavigationInsets, isMobileWebview, platformType, setPlatformOverride } from '@/utils/platform'
 import { appName } from '@/utils/edition'
 
@@ -237,3 +239,5 @@ void router.isReady().then(() => {
     document.documentElement.dataset.jcAppReady = 'true'
   })
 })
+
+window.setTimeout(() => jcDiag('t5000'), 5000)

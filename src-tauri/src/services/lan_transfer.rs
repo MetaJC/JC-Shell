@@ -2132,7 +2132,8 @@ impl LanService {
             }
             match self.send_file_to(device, &item.path, Some(&item)).await {
                 Ok(_) => {
-                    let _ = lan_outbox::remove(&item.id);
+                    // 只删元数据、保留副本：发送端气泡的缩略图还要读这个路径
+                    let _ = lan_outbox::finish(&item.id);
                 }
                 Err(e) => {
                     lan_outbox::mark_attempt(&item.id);

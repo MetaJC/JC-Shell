@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter};
 
-use crate::common::AppResult;
+use crate::common::{AppError, AppResult};
 use crate::repositories::setting_repo::SettingRepository;
 use crate::services::auth::{
     AuthClientConfig, AuthState, AuthService, OAuthClient, PhoneCaptchaData, QrConfirmResult,
@@ -168,13 +168,35 @@ pub async fn qr_login_cancel(
     oauth.qr_cancel(&ticket).await
 }
 
+/// 把 reqwest 传输层错误翻成用户能看懂的提示（原始错误附在后面便于排查）
+///
+/// 典型场景：手机常驻后台后连接池里的 socket 被运营商 NAT 掐断，
+/// 扫码时复用到死连接会得到 `error sending request`，直接展示英文原文用户无法理解。
+fn friendly_net_error(err: AppError) -> AppError {
+    if let AppError::Internal(msg) = &err {
+        if msg.contains("error sending request")
+            || msg.contains("HTTP 请求失败")
+            || msg.contains("tcp connect error")
+            || msg.contains("timed out")
+        {
+            return AppError::Internal(format!(
+                "网络连接失败：连不上后端服务器，请检查手机网络后重试。({msg})"
+            ));
+        }
+    }
+    err
+}
+
 /// 手机：扫码后标记已扫描（匿名）
 #[tauri::command]
 pub async fn qr_scan(
     ticket: String,
     oauth: tauri::State<'_, Arc<OAuthClient>>,
 ) -> AppResult<()> {
-    oauth.qr_scan(&ticket, None).await
+    oauth
+        .qr_scan(&ticket, None)
+        .await
+        .map_err(friendly_net_error)
 }
 
 /// 手机：确认登录（Bearer JWT，手机端需已登录）
@@ -183,7 +205,7 @@ pub async fn qr_confirm(
     ticket: String,
     oauth: tauri::State<'_, Arc<OAuthClient>>,
 ) -> AppResult<QrConfirmResult> {
-    oauth.qr_confirm(&ticket).await
+    oauth.qr_confirm(&ticket).await.map_err(friendly_net_error)
 }
 
 /// 手机号 + 验证码一步登录

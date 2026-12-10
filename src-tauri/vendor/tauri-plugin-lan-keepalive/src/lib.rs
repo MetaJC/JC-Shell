@@ -301,14 +301,34 @@ impl<R: Runtime> LanKeepAlive<R> {
     ///
     /// 相册会挂起等待用户选择，绝不能阻塞 Tokio worker；用异步 JNI 等回调。
     pub async fn pick_images(&self) -> crate::Result<Vec<PickedImage>> {
+        self.pick_media(false).await
+    }
+
+    /// 打开系统相册/媒体选择器；`include_video` 为真时同时允许选中视频。
+    pub async fn pick_media(&self, include_video: bool) -> crate::Result<Vec<PickedImage>> {
         #[derive(serde::Deserialize)]
         struct Picked { images: Vec<PickedImage> }
         let r: Picked = self
             .0
-            .run_mobile_plugin_async("pick_images", ())
+            .run_mobile_plugin_async(
+                "pick_images",
+                serde_json::json!({ "includeVideo": include_video }),
+            )
             .await
             .map_err(Error::PluginInvoke)?;
         Ok(r.images)
+    }
+
+    /// 调起系统相机拍照，返回已落盘的缓存文件（path 即实际路径）。
+    pub async fn capture_photo(&self) -> crate::Result<PickedImage> {
+        #[derive(serde::Deserialize)]
+        struct Shot { name: String, path: String }
+        let r: Shot = self
+            .0
+            .run_mobile_plugin_async("capture_photo", ())
+            .await
+            .map_err(Error::PluginInvoke)?;
+        Ok(PickedImage { name: r.name, data: String::new(), path: r.path })
     }
 
     /// 移动端系统级通知

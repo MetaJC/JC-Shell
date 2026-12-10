@@ -23,6 +23,7 @@
 use crate::common::{paths, AppError, AppResult};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const DEFAULT_RETENTION_DAYS: u64 = 7;
 
@@ -160,6 +161,55 @@ pub fn enqueue_text(
     Ok(item)
 }
 
+/// 补发成功：只摘掉元数据，**保留文件副本**。
+///
+/// 发送方自己的图片/视频气泡就是靠这份副本出缩略图的（`lan_image_data` 读 path）。
+/// 之前这里连副本一起删，对方上线补发成功后，发送端的图片气泡立刻变成「图片」灰块，
+/// 重启后更是完全找不回来。副本改由 cleanup_sent_files 按保留天数回收。
+pub fn finish(id: &str) -> AppResult<()> {
+    let meta = meta_dir().join(format!("{id}.json"));
+    if meta.exists() {
+        let _ = std::fs::remove_file(&meta);
+    }
+    Ok(())
+}
+
+static LAST_CLEANUP_AT: AtomicU64 = AtomicU64::new(0);
+
+/// 回收「已发完」的副本：没有 meta 对应、且超过保留天数的文件。
+/// 每个进程每小时最多扫一次，避免每次心跳都遍历目录。
+pub fn cleanup_sent_files() {
+    let now = now_millis();
+    let last = LAST_CLEANUP_AT.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 60 * 60 * 1000 {
+        return;
+    }
+    if LAST_CLEANUP_AT.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+        return;
+    }
+    let cutoff = now.saturating_sub(retention_days() * 24 * 60 * 60 * 1000);
+    let Ok(entries) = std::fs::read_dir(files_dir()) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else { continue };
+        // 文件名格式：<id>_<name>，id 里没有下划线
+        let id = name.split('_').next().unwrap_or("");
+        if id.is_empty() || meta_dir().join(format!("{id}.json")).exists() {
+            continue;
+        }
+        let created = entry
+            .metadata()
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(now);
+        if created < cutoff {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
 fn remove_meta(item: &PendingItem) {
     let _ = std::fs::remove_file(meta_dir().join(format!("{}.json", item.id)));
     let _ = std::fs::remove_file(&item.path);
@@ -167,6 +217,7 @@ fn remove_meta(item: &PendingItem) {
 
 /// 列出未过期暂存；顺带清理过期项（默认 7 天，配置 1~30）
 pub fn list_pending() -> Vec<PendingItem> {
+    cleanup_sent_files();
     let cutoff = now_millis().saturating_sub(retention_days() * 24 * 60 * 60 * 1000);
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(meta_dir()) else { return out };

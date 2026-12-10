@@ -75,10 +75,14 @@ struct Inner {
 
 impl OAuthClient {
     pub fn new(cfg: AuthClientConfig) -> Self {
-        let http = crate::common::http::apply_client_defaults(HttpClient::builder())
-            .timeout(Duration::from_secs(15))
-            .build()
-            .expect("reqwest::Client 构建失败");
+        // 复用进程级共享客户端（见 common/http.rs）：自带 UA / WAF 放行头 / connect_timeout /
+        // TCP keep-alive / pool_idle_timeout。
+        //
+        // 早期这里用独立 builder 只设了总超时，缺 keep-alive 与空闲连接上限，
+        // 移动端常驻后台后连接池里的 socket 会被运营商 NAT 掐断，下次请求复用到死连接
+        // 就会得到 `error sending request`（扫码/登录偶发"内部错误"的根因），
+        // 因此走共享客户端 + send_with_retry 重试。
+        let http = crate::common::http::client().clone();
         Self {
             inner: Arc::new(Inner {
                 cfg: RwLock::new(cfg),
@@ -115,14 +119,11 @@ impl OAuthClient {
             ));
         }
         let url = format!("{}{}", cfg.server_base_url.trim_end_matches('/'), path);
-        let resp = self
-            .inner
-            .http
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .map_err(|e| AppError::Internal(format!("HTTP 请求失败: {e}")))?;
+        let request_body = body.clone();
+        let resp = crate::common::http::send_with_retry(|| {
+            self.inner.http.post(&url).json(&request_body).send()
+        })
+        .await?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -151,14 +152,10 @@ impl OAuthClient {
             ));
         }
         let url = format!("{}{}", cfg.server_base_url.trim_end_matches('/'), path);
-        let resp = self
-            .inner
-            .http
-            .get(&url)
-            .bearer_auth(access_token)
-            .send()
-            .await
-            .map_err(|e| AppError::Internal(format!("HTTP 请求失败: {e}")))?;
+        let resp = crate::common::http::send_with_retry(|| {
+            self.inner.http.get(&url).bearer_auth(access_token).send()
+        })
+        .await?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {
@@ -186,13 +183,7 @@ impl OAuthClient {
             ));
         }
         let url = format!("{}{}", cfg.server_base_url.trim_end_matches('/'), path);
-        let resp = self
-            .inner
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| AppError::Internal(format!("HTTP 请求失败: {e}")))?;
+        let resp = crate::common::http::send_with_retry(|| self.inner.http.get(&url).send()).await?;
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
         if !status.is_success() {

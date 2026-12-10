@@ -27,5 +27,9 @@ fn main() {
     println!("cargo:rerun-if-changed=icons/128x128.png");
     println!("cargo:rerun-if-changed=icons/128x128@2x.png");
     println!("cargo:rerun-if-changed=icons/taskbar.ico");
+    // 前端资源（dist）是编译期由 tauri::generate_context! / tauri-codegen 打包进产物的，
+    // 而 cargo 与 tauri-build 都不会自动跟踪它。缺这一行时，vite build 之后再 cargo build
+    // 只会重编 Rust 代码、复用旧的资源快照，APK 里永远是上一次的前端（改了页面却看不到效果）。
+    println!("cargo:rerun-if-changed=../dist");
     tauri_build::build()
 }

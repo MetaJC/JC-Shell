@@ -157,6 +157,12 @@ class NotificationSettingsArgs {
     var dnd: Boolean = false
 }
 
+@InvokeArg
+class PickImagesArgs {
+    /** true = 同时放行图片与视频（发送图片按钮要能选相册里的视频） */
+    var includeVideo: Boolean = false
+}
+
 @TauriPlugin(
     permissions = [
         Permission(alias = "gallery", strings = [android.Manifest.permission.READ_MEDIA_IMAGES]),
@@ -1431,24 +1437,40 @@ class LanKeepalivePlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(result)
     }
 
-    /** 直接打开系统相册：13+ 用官方照片选择器，旧版本用 ACTION_PICK */
+    /**
+     * 直接打开系统相册/媒体选择器。
+     *
+     * includeVideo = true 时改用 ACTION_GET_CONTENT + EXTRA_MIME_TYPES 同时放行图片与视频：
+     * Android 13 的官方照片选择器（ACTION_PICK_IMAGES）只认单一 MIME，无法混合。
+     * 系统若装了照片选择器（14+ 或 Play 商店的 SE 扩展）会自动接管这个 Intent，
+     * 仍然是网格相册；否则落到文件选择器，至少能选到视频。
+     */
     @Command
     fun pick_images(invoke: Invoke) {
+        val args = runCatching { invoke.parseArgs(PickImagesArgs::class.java) }.getOrNull()
+        val includeVideo = args?.includeVideo == true
         activity.runOnUiThread {
-            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                Intent(MediaStore.ACTION_PICK_IMAGES).apply {
-                    type = "image/*"
-                    putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, 10)
+            val intent = when {
+                includeVideo -> buildMixedMediaIntent()
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> {
+                    Intent(MediaStore.ACTION_PICK_IMAGES).apply {
+                        type = "image/*"
+                        putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, 10)
+                    }
                 }
-            } else buildLegacyPickIntent()
+                else -> buildLegacyPickIntent()
+            }
             try {
                 startActivityForResult(invoke, intent, "onPickedImages")
             } catch (_: android.content.ActivityNotFoundException) {
                 try {
                     startActivityForResult(invoke, Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                        type = "image/*"
+                        type = if (includeVideo) "*/*" else "image/*"
                         addCategory(Intent.CATEGORY_OPENABLE)
                         putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                        if (includeVideo) {
+                            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+                        }
                     }, "onPickedImages")
                 } catch (error: Exception) {
                     invoke.reject("无法打开系统相册: ${error.message}")
@@ -1457,6 +1479,87 @@ class LanKeepalivePlugin(private val activity: Activity) : Plugin(activity) {
                 invoke.reject("无法打开系统相册: ${error.message}")
             }
         }
+    }
+
+    /** 图片 + 视频混合选择：GET_CONTENT 是唯一被所有 ROM 支持的混合入口。 */
+    private fun buildMixedMediaIntent(): Intent =
+        Intent(Intent.ACTION_GET_CONTENT).apply {
+            type = "*/*"
+            addCategory(Intent.CATEGORY_OPENABLE)
+            putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+        }
+
+    /** 拍照落盘的目标路径：Activity 回调时用来校验文件是否真的写出来了 */
+    private var pendingPhotoPath: String? = null
+
+    /**
+     * 调起系统相机拍照，返回缓存文件路径。
+     *
+     * 为什么不走 WebView 的 <input capture>：Android 版 wry 的 onShowFileChooser
+     * 只按 accept 过滤、忽略 capture 语义，结果永远弹相册；只有原生
+     * ACTION_IMAGE_CAPTURE 才能真正打开相机。
+     */
+    @Command
+    fun capture_photo(invoke: Invoke) {
+        activity.runOnUiThread {
+            try {
+                val dir = File(activity.cacheDir, "jc-camera").apply { mkdirs() }
+                val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
+                    .format(java.util.Date())
+                val dst = File(dir, "IMG_$stamp.jpg")
+                val uri = FileProvider.getUriForFile(
+                    activity, "${activity.packageName}.fileprovider", dst
+                )
+                val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                    putExtra(MediaStore.EXTRA_OUTPUT, uri)
+                    addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                // 有些 ROM（鸿蒙兼容层）受包可见性影响，resolveActivity 会误报 null；
+                // 只要设备声明了相机硬件就照常尝试启动，避免无谓地把用户挡回去
+                if (intent.resolveActivity(activity.packageManager) == null &&
+                    !activity.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
+                ) {
+                    invoke.reject("未找到可用的相机应用")
+                    return@runOnUiThread
+                }
+                // 部分 ROM（EMUI/MIUI）不做隐式授权，必须显式把写权限授给相机应用
+                runCatching {
+                    activity.packageManager.queryIntentActivities(intent, 0).forEach { info ->
+                        activity.grantUriPermission(
+                            info.activityInfo.packageName, uri,
+                            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION
+                        )
+                    }
+                }
+                pendingPhotoPath = dst.absolutePath
+                startActivityForResult(invoke, intent, "onPhotoCaptured")
+            } catch (e: Exception) {
+                invoke.reject("打开相机失败: ${e.message}")
+            }
+        }
+    }
+
+    @ActivityCallback
+    fun onPhotoCaptured(invoke: Invoke, result: ActivityResult) {
+        val path = pendingPhotoPath
+        pendingPhotoPath = null
+        if (result.resultCode != Activity.RESULT_OK) {
+            // 用户取消：清掉预建的 0 字节空壳，避免 cacheDir 越积越多
+            path?.let { runCatching { File(it).delete() } }
+            invoke.reject("cancel")
+            return
+        }
+        val file = path?.let { File(it) }
+        if (file == null || !file.exists() || file.length() <= 0L) {
+            invoke.reject("拍照未返回图片")
+            return
+        }
+        invoke.resolve(JSObject().apply {
+            put("name", file.name)
+            put("path", file.absolutePath)
+        })
     }
 
     /**
@@ -1510,8 +1613,13 @@ class LanKeepalivePlugin(private val activity: Activity) : Plugin(activity) {
                 val array = org.json.JSONArray()
                 val dir = File(activity.cacheDir, "lan-send").apply { mkdirs() }
                 for (uri in uris) {
-                    val name = runCatching { displayNameOf(uri) }.getOrNull() ?: "图片.jpg"
-                    val (dst, finalName) = uniqueCacheFile(dir, name, "截图.jpg")
+                    val name = runCatching { displayNameOf(uri) }.getOrNull().orEmpty()
+                    // 视频和图片共用这条落盘逻辑；拿不到显示名时按 MIME 给合理兜底名，
+                    // 否则视频会被命名成 .jpg，发送端 MIME 判定跟着出错
+                    val isVideo = (activity.contentResolver.getType(uri) ?: "").startsWith("video/")
+                    val (dst, finalName) = uniqueCacheFile(
+                        dir, name, if (isVideo) "视频.mp4" else "图片.jpg"
+                    )
                     val copied = try {
                         activity.contentResolver.openInputStream(uri)?.use { input ->
                             java.io.FileOutputStream(dst).use { out -> input.copyTo(out, 64 * 1024) }
@@ -1564,6 +1672,6 @@ class LanKeepalivePlugin(private val activity: Activity) : Plugin(activity) {
                 if (!name.isNullOrBlank()) return name
             }
         }
-        return "截图.jpg"
+        return ""
     }
 }

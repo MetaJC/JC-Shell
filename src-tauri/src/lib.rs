@@ -1127,7 +1127,7 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
             commands::lan_save_media_store,
             commands::lan_share_file,
             commands::lan_save_to_downloads,
-            commands::lan_pick_gallery_images,
+            commands::lan_pick_gallery_images, commands::lan_capture_photo,
             commands::lan_request_permission, commands::lan_request_background,
             commands::lan_scan_qr, commands::lan_camera_state, commands::lan_open_app_settings,
             commands::lan_restore_webview_bg,

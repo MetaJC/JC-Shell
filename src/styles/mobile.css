@@ -2342,22 +2342,39 @@ html.jc-platform-mobile .jc-splash__logo-wrap {
   position: absolute;
   left: 50%;
   top: 50%;
-  width: 96px;
-  height: 96px;
-  margin: -48px 0 0 -48px;
-  border-radius: 26px;
+  width: 178px;
+  height: 178px;
+  margin: -89px 0 0 -89px;
+  border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: linear-gradient(160deg, rgba(255, 255, 255, .10), rgba(255, 255, 255, .03));
-  border: 1px solid rgba(255, 255, 255, .10);
-  box-shadow: 0 18px 44px rgba(0, 0, 0, .45), 0 0 0 6px rgba(53, 217, 154, .06);
-  animation: jc-splash-pop .62s cubic-bezier(.22, 1.4, .36, 1) both;
+  /* 不画卡片：LOGO 自身透明，只垫一层极淡的白色径向光斑，
+     让熊猫的黑色块面在深底上不糊成一片 */
+  background: radial-gradient(circle, rgba(255, 255, 255, .26) 0%, rgba(255, 255, 255, .10) 48%, rgba(255, 255, 255, 0) 74%);
+  animation: jc-splash-pop .5s cubic-bezier(.22, 1.4, .36, 1);
 }
+/* LOGO 本体在 styles/splash-logo.css 里以 base64 背景绘制（::after），
+   这里只负责居中容器与底衬光斑 */
 html.jc-platform-mobile .jc-splash__logo {
-  width: 62px;
-  height: 62px;
+  display: block;
+  width: 158px;
+  height: 158px;
   object-fit: contain;
+}
+/* 临时自检行（定位环心空白用，拿到结论后连同 collectBootDiag 一起删） */
+html.jc-platform-mobile .jc-splash__diag {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  font-size: 10px;
+  line-height: 1.4;
+  text-align: center;
+  color: rgba(190, 236, 234, .58);
+  word-break: break-all;
+  pointer-events: none;
 }
 html.jc-platform-mobile .jc-splash__title {
   margin-top: 8px;
@@ -2409,8 +2426,10 @@ html.jc-platform-mobile .jc-splash__hint {
 @keyframes jc-splash-spin { to { transform: rotate(360deg); } }
 @keyframes jc-splash-spin-rev { to { transform: rotate(-360deg); } }
 @keyframes jc-splash-pop {
-  0% { transform: scale(.6); opacity: 0; }
-  100% { transform: scale(1); opacity: 1; }
+  /* 只做缩放，不做淡入：opacity 从 0 起会让 LOGO 在启动瞬间"隐形"，
+     而 splash 往往撑不到动画走完，用户就一直看不到环心的图 */
+  0% { transform: scale(.72); }
+  100% { transform: scale(1); }
 }
 @keyframes jc-splash-rise {
   0% { transform: translateY(14px); opacity: 0; }
@@ -2491,6 +2510,13 @@ html.jc-platform-mobile .m-qrscan__hole {
   background: transparent;
 }
 html.jc-platform-mobile .m-qrscan--blocked .m-qrscan__hole { background: #0b0f18; }
+/*
+ * 已识别 / 登录成功态：相机预览已经收工，取景洞背后不再有相机画面。
+ * 此时若不填实色，洞口会把下层页面（设置菜单等）透出来 —— 表现为「对勾贴在菜单上」。
+ * 整块底板与洞口一起转纯黑，保持与扫描态一致的黑边观感。
+ */
+html.jc-platform-mobile .m-qrscan--opaque { background: #000; }
+html.jc-platform-mobile .m-qrscan--opaque .m-qrscan__hole { background: #000; }
 html.jc-platform-mobile .m-qrscan__pane--bottom {
   flex: 1; min-height: 0;
   display: flex; align-items: flex-start; justify-content: center;

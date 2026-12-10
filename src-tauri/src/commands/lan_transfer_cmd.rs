@@ -1059,8 +1059,14 @@ pub struct GalleryImage {
 }
 
 /// 直接打开系统相册/照片选择器并读取所选图片（base64，无 data URL 前缀）
+///
+/// `include_video` 为真时同时放行视频——「发送图片」按钮要能直接选相册里的视频，
+/// 落盘后与图片走同一条发送链路（path 直连，不经过 base64）。
 #[tauri::command]
-pub async fn lan_pick_gallery_images(app: AppHandle) -> AppResult<Vec<GalleryImage>> {
+pub async fn lan_pick_gallery_images(
+    app: AppHandle,
+    include_video: Option<bool>,
+) -> AppResult<Vec<GalleryImage>> {
     #[cfg(mobile)]
     {
         use tauri_plugin_lan_keepalive::LanKeepAliveExt;
@@ -1068,7 +1074,7 @@ pub async fn lan_pick_gallery_images(app: AppHandle) -> AppResult<Vec<GalleryIma
         // 不再用 spawn_blocking 占死一个 Tokio 线程。
         let images = app
             .lan_keepalive()
-            .pick_images()
+            .pick_media(include_video.unwrap_or(false))
             .await
             .map_err(|e| crate::common::AppError::Internal(format!("读取相册失败: {e}")))?;
         Ok(images
@@ -1078,8 +1084,31 @@ pub async fn lan_pick_gallery_images(app: AppHandle) -> AppResult<Vec<GalleryIma
     }
     #[cfg(not(mobile))]
     {
-        let _ = app;
+        let _ = (app, include_video);
         Ok(Vec::new())
+    }
+}
+
+/// 调起系统相机拍照，返回已落盘的缓存文件（手机端专属）
+///
+/// WebView 的 `<input type=file capture>` 在 Android 上会被忽略、只弹相册，
+/// 必须由原生 ACTION_IMAGE_CAPTURE 打开相机。
+#[tauri::command]
+pub async fn lan_capture_photo(app: AppHandle) -> AppResult<GalleryImage> {
+    #[cfg(mobile)]
+    {
+        use tauri_plugin_lan_keepalive::LanKeepAliveExt;
+        let shot = app
+            .lan_keepalive()
+            .capture_photo()
+            .await
+            .map_err(|e| crate::common::AppError::Internal(format!("拍照失败: {e}")))?;
+        Ok(GalleryImage { name: shot.name, data: shot.data, path: shot.path })
+    }
+    #[cfg(not(mobile))]
+    {
+        let _ = app;
+        Err(crate::common::AppError::Internal("拍照仅在移动端可用".into()))
     }
 }
 
