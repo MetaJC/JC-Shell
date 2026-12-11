@@ -50,7 +50,16 @@ pub fn ensure_macos_lan_host() -> Result<(), String> {
         .parent()
         .and_then(Path::parent)
         .ok_or("无法定位 macOS App 目录")?;
-    let helper = contents.join("Resources").join("binaries").join("jc-lan-service");
+    let binaries = contents.join("Resources").join("binaries");
+    // 新布局：服务是 agent .app（有 bundle id，才能用系统通知中心弹横幅）
+    let bundled = binaries
+        .join("JC Shell 后台接收.app")
+        .join("Contents")
+        .join("MacOS")
+        .join("jc-lan-service");
+    // 旧布局：裸二进制（老安装包遗留），仅作回退
+    let bare = binaries.join("jc-lan-service");
+    let helper = if bundled.exists() { bundled } else { bare };
     if !helper.exists() {
         return Err(format!("后台接收程序不存在: {}", helper.display()));
     }

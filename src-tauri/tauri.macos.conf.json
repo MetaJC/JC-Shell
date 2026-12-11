@@ -1,0 +1,10 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "resources": [
+      "icons/icon.ico",
+      "binaries/JC Shell 后台接收.app",
+      "windows/update-helper.ps1"
+    ]
+  }
+}
