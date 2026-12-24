@@ -278,6 +278,54 @@ pub struct RusshSessionHandle {
     shell_pid: Arc<AtomicU64>,
 }
 
+/// RusshSessionHandle 内部复用方法：与 list_dir 共用同一条已缓存的 SFTP 会话。
+/// 背景：SFTP 独立模式（FtpPage）建的是「不挂交互式 Shell」的 SSH 会话，服务器常限制
+/// 单用户并发连接 / 通道数；list_dir 复用 self.sftp 一直正常，而 read_file_bytes /
+/// write_file_text 每次 open_sftp_session 重拨新 TCP 连接，重拨一失败就直接报错，
+/// 表现为「能列目录，但双击文件提示服务暂不可用」。
+impl RusshSessionHandle {
+    async fn lock_cached_sftp(
+        &self,
+        op: &str,
+    ) -> AppResult<
+        Option<
+            tokio::sync::MutexGuard<
+                '_,
+                Option<(russh_sftp::client::SftpSession, Option<tokio::task::JoinHandle<()>>)>,
+            >,
+        >,
+    > {
+        let mut guard = self.sftp.lock().await;
+        if guard.is_none() {
+            let sftp_opt = match tokio::time::timeout(Duration::from_secs(20), open_sftp_session(&self.config)).await {
+                Ok(r) => r?,
+                Err(_) => {
+                    tracing::warn!(op, "SFTP 会话建立超时(20s)");
+                    // 重拨超时按 SFTP 不可用处理，交由调用方回退 base64 exec 通道
+                    return Ok(None);
+                }
+            };
+            let (s, d) = match sftp_opt {
+                Some(pair) => pair,
+                None => return Ok(None), // 远端不支持 sftp 子系统 → 回退 base64
+            };
+            *guard = Some((s, Some(d)));
+        }
+        Ok(Some(guard))
+    }
+
+    /// 缓存通道上的 SFTP 操作失败时调用：丢弃死链（关闭对应驱动任务），下次操作自动重建
+    fn invalidate_cached_sftp(
+        guard: &mut Option<(russh_sftp::client::SftpSession, Option<tokio::task::JoinHandle<()>>)>,
+    ) {
+        if let Some((_s, drive)) = guard.take() {
+            if let Some(d) = drive {
+                d.abort();
+            }
+        }
+    }
+}
+
 #[async_trait::async_trait]
 impl SshSessionHandle for RusshSessionHandle {
     async fn write(&self, data: &[u8]) -> AppResult<()> {
@@ -416,51 +464,52 @@ impl SshSessionHandle for RusshSessionHandle {
     }
 
     async fn read_file_bytes(&self, path: &str, max_bytes: u64) -> AppResult<Vec<u8>> {
-        // SFTP 直读；不可用时回退 `base64 <path>` 输出解码（绕过输出大小限制）。
-        // open_sftp_session 内部步骤（认证/请求子系统/SftpSession 握手）无外层超时，
-        // 服务器不支持 SFTP 或响应缓慢时会整体挂起，表现为前端"一直卡 loading"。
-        // 这里给建连加 20s 超时，超时回退 base64 通道（其 exec 自带超时，必然有结果）。
-        let sftp_opt = match tokio::time::timeout(
-            Duration::from_secs(20),
-            open_sftp_session(&self.config),
-        )
-        .await
-        {
-            Ok(r) => r?,
-            Err(_) => {
-                tracing::warn!(path = %path, "SFTP 会话建立超时(20s)，回退 base64 通道");
-                None
-            }
-        };
-        if let Some((sftp, drive)) = sftp_opt {
-            // SFTP 读取/关闭整体加 20s 外层超时：服务器死锁、网络半开等
-            // 场景下避免永久挂起；超时后 drive.abort() 强制中断 russh 子任务。
-            let result: AppResult<Vec<u8>> = match tokio::time::timeout(
-                Duration::from_secs(20),
-                async {
-                    if let Ok(m) = sftp.metadata(path).await {
-                        if m.len() > max_bytes {
-                            return Err(AppError::Validation(format!("文件过大（{} 字节），超出编辑器上限", m.len())));
+        // 优先复用主连接上已建立/已缓存的 SFTP 会话（与 list_dir 同一通道，毫秒级、不重拨 SSH）；
+        // 仅当远端不支持 SFTP 子系统时才回退 `base64 <path>` exec 通道。
+        // 缓存通道空闲过久被服务端断开时，清缓存重连后自动重试 1 次（避免偶发首点失败）。
+        for attempt in 0..2 {
+            let mut cached = self.lock_cached_sftp("read_file_bytes").await?;
+            if let Some(guard) = cached.as_mut() {
+                let result: AppResult<Vec<u8>> = match tokio::time::timeout(
+                    Duration::from_secs(20),
+                    async {
+                        let sftp = &guard.as_ref().unwrap().0;
+                        if let Ok(m) = sftp.metadata(path).await {
+                            if m.len() > max_bytes {
+                                return Err(AppError::Validation(format!("文件过大（{} 字节），超出编辑器上限", m.len())));
+                            }
+                        }
+                        sftp.read(path.to_string())
+                            .await
+                            .map_err(|e| AppError::Ssh(format!("读取远程文件失败 {path}: {e}")))
+                    },
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(AppError::Ssh(format!("SFTP 读取超时(20s): {path}"))),
+                };
+                match result {
+                    Ok(data) => {
+                        if data.len() as u64 > max_bytes {
+                            return Err(AppError::Validation(format!("文件过大（{} 字节），超出编辑器上限", data.len())));
+                        }
+                        return Ok(data);
+                    }
+                    Err(e) => {
+                        // 参数/业务类错误（文件过大、不存在、权限拒绝）重连无意义，直接返回；
+                        // 仅传输层错误（Ssh）且首次失败时清死链重试一次。
+                        let retryable = matches!(e, AppError::Ssh(_)) && attempt == 0;
+                        tracing::warn!(path = %path, err = %e, retry = retryable, "SFTP 读取失败");
+                        Self::invalidate_cached_sftp(guard);
+                        if !retryable {
+                            return Err(e);
                         }
                     }
-                    sftp.read(path.to_string())
-                        .await
-                        .map_err(|e| AppError::Ssh(format!("读取远程文件失败 {path}: {e}")))
-                },
-            )
-            .await
-            {
-                Ok(r) => r,
-                Err(_) => Err(AppError::Ssh(format!("SFTP 读取超时(20s): {path}"))),
-            };
-            // close 也加 2s 兜底，避免通道半死时 close 自身挂起
-            let _ = tokio::time::timeout(Duration::from_secs(2), sftp.close()).await;
-            drive.abort();
-            let data = result?;
-            if data.len() as u64 > max_bytes {
-                return Err(AppError::Validation(format!("文件过大（{} 字节），超出编辑器上限", data.len())));
+                }
+            } else {
+                break; // 子系统不可用 → 跳出循环走 base64 回退
             }
-            return Ok(data);
         }
         use base64::Engine;
         let out = exec_remote_command(&self.config, &format!("base64 {}", shell_quote(path))).await?;
@@ -476,22 +525,36 @@ impl SshSessionHandle for RusshSessionHandle {
 
     async fn write_file_text(&self, path: &str, content: &str, encoding: &str) -> AppResult<()> {
         let bytes = transfer::encode_text(content, encoding);
-        if let Some((sftp, drive)) = open_sftp_session(&self.config).await? {
-            use tokio::io::AsyncWriteExt;
-            let result: AppResult<()> = async {
-                let mut f = sftp
-                    .create(path)
-                    .await
-                    .map_err(|e| AppError::Ssh(format!("创建远程文件失败 {path}: {e}")))?;
-                f.write_all(&bytes)
-                    .await
-                    .map_err(|e| AppError::Ssh(format!("写入远程文件失败 {path}: {e}")))?;
-                f.flush().await.map_err(|e| AppError::Ssh(format!("远端写入失败: {e}")))
+        let mut cached = self.lock_cached_sftp("write_file_text").await?;
+        if let Some(guard) = cached.as_mut() {
+            let sftp = &guard.as_ref().unwrap().0;
+            let result: AppResult<()> = match tokio::time::timeout(
+                Duration::from_secs(20),
+                async {
+                    use tokio::io::AsyncWriteExt;
+                    let mut f = sftp
+                        .create(path)
+                        .await
+                        .map_err(|e| AppError::Ssh(format!("创建远程文件失败 {path}: {e}")))?;
+                    f.write_all(&bytes)
+                        .await
+                        .map_err(|e| AppError::Ssh(format!("写入远程文件失败 {path}: {e}")))?;
+                    f.flush().await.map_err(|e| AppError::Ssh(format!("远端写入失败: {e}")))
+                },
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => Err(AppError::Ssh(format!("SFTP 写入超时(20s): {path}"))),
+            };
+            match result {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    tracing::warn!(path = %path, err = %e, "缓存 SFTP 写入失败，已丢弃死链下次重建");
+                    Self::invalidate_cached_sftp(guard);
+                    return Err(e);
+                }
             }
-            .await;
-            let _ = sftp.close().await;
-            drive.abort();
-            return result;
         }
         // 回退：`base64 -d > path` exec 通道
         use base64::Engine;

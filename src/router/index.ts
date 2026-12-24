@@ -18,6 +18,7 @@ import TerminalWindow from '@/views/TerminalWindow.vue'
 import SettingsView from '@/views/SettingsView.vue'
 import FeedbackView from '@/views/FeedbackView.vue'
 import TabGhostView from '@/views/TabGhostView.vue'
+import TrayPopupView from '@/views/TrayPopupView.vue'
 
 const routes: RouteRecordRaw[] = [
   {
@@ -48,6 +49,12 @@ const routes: RouteRecordRaw[] = [
     path: '/tab-ghost',
     name: 'TabGhost',
     component: TabGhostView
+  },
+  {
+    // 托盘悬停未读快捷入口窗口（透明圆角卡片）
+    path: '/tray-popup',
+    name: 'TrayPopup',
+    component: TrayPopupView
   }
 ]
 

@@ -1,6 +1,6 @@
 [package]
 name = "jc-shell"
-version = "0.4.0"
+version = "0.4.1"
 description = "JC Shell — 跨平台 SSH 终端 + AI 助手"
 authors = ["OpenJC"]
 homepage = "https://www.openjc.cc"
@@ -17,6 +17,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2.0", features = [] }
 
 [dependencies]
+bytes = "1"
 tauri = { version = "2.0", features = ["protocol-asset", "tray-icon", "image-png", "image-ico"] }
 libc = "0.2"
 tauri-plugin-os = "2.0"

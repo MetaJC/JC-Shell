@@ -2709,13 +2709,14 @@ dependencies = [
 
 [[package]]
 name = "jc-shell"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "aes",
  "aes-gcm",
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "bytes",
  "chrono",
  "device_query",
  "dirs 5.0.1",

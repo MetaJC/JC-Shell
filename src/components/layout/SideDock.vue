@@ -204,7 +204,8 @@ function togglePin() {
 function onItemClick(item: DockItem) {
   dockStore.setActivePage(item.key)
   if (item.key === 'lanTransfer' && !lanTransferStore.isMobile) {
-    void lanTransferStore.markAllSessionsRead()
+    // 进入互传页只清当前正在查看的会话未读，其他设备未读角标与闪烁保留到用户点击查看
+    void lanTransferStore.markActiveSessionRead()
   }
 }
 

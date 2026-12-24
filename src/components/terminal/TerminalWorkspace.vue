@@ -110,10 +110,12 @@
       :zen="!!zen"
       :fullscreen="isFullscreen"
       :disconnected="activeDisconnected"
+      :interrupt-available="!!activeSessionTab?.connected && !!activeSessionTab?.sessionId"
       @toggle-agent="toggleAgent"
       @toggle-zen="toggleZen"
       @toggle-fullscreen="toggleFullscreen"
       @reconnect="reconnectActive"
+      @interrupt="interruptActive"
       @clear="clearActiveTerminal"
       @open-dashboard="dockStore.setActivePage('dashboard')"
     />
@@ -1859,6 +1861,14 @@ onBeforeUnmount(() => {
 function clearActiveTerminal() {
   const tabId = termStore.activeTabId
   if (tabId) paneRefs.get(tabId)?.term?.clear()
+}
+
+/** 中断当前终端输入，交由 TerminalView 处理 Shell / Agent 两种模式 */
+function interruptActive() {
+  const tabId = termStore.activeTabId
+  const tab = termStore.tabs.find(item => item.id === tabId)
+  if (!tabId || !tab?.connected || !tab.sessionId) return
+  paneRefs.get(tabId)?.term?.interrupt?.()
 }
 
 /** 导出当前激活终端日志（序列化 scrollback → 写入文件） */

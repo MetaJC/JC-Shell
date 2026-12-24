@@ -53,6 +53,11 @@ import java.util.Collections
 import java.util.concurrent.Executors
 
 @InvokeArg
+class KeepaliveConfigArgs {
+    var bgEnabled: Boolean = true
+}
+
+@InvokeArg
 class StartArgs {
     lateinit var title: String
     lateinit var body: String
@@ -168,6 +173,7 @@ class PickImagesArgs {
     permissions = [
         Permission(alias = "gallery", strings = [android.Manifest.permission.READ_MEDIA_IMAGES]),
         Permission(alias = "galleryLegacy", strings = [android.Manifest.permission.READ_EXTERNAL_STORAGE]),
+        Permission(alias = "storageWrite", strings = [android.Manifest.permission.WRITE_EXTERNAL_STORAGE]),
         Permission(alias = "camera", strings = [android.Manifest.permission.CAMERA]),
         Permission(alias = "notifications", strings = [android.Manifest.permission.POST_NOTIFICATIONS]),
     ]
@@ -231,28 +237,74 @@ class LanKeepalivePlugin(private val activity: Activity) : Plugin(activity) {
         invoke.resolve(result)
     }
 
+    @Volatile private var uiFg = false
+    @Volatile private var startedCount = 0
+    private var lifecycleCallbacksRegistered = false
+
+    private val uiStateHandler = Handler(Looper.getMainLooper())
+    private val uiStateTask = object : Runnable {
+        override fun run() {
+            if (!uiFg) return
+            LanUiState.write(activity, true)
+            uiStateHandler.postDelayed(this, 2000L)
+        }
+    }
+
+    private fun applyUiForeground(fg: Boolean) {
+        uiFg = fg
+        LanNotifications.appForeground = fg
+        LanUiState.write(activity, fg)
+        uiStateHandler.removeCallbacks(uiStateTask)
+        if (fg) uiStateHandler.postDelayed(uiStateTask, 2000L)
+        try { setRustAppRunning(if (fg) 1 else 0) } catch (_: UnsatisfiedLinkError) { }
+        try { setRustAppForeground(if (fg) 1 else 0) } catch (_: UnsatisfiedLinkError) { }
+    }
+
+    override fun load(webView: android.webkit.WebView) {
+        super.load(webView)
+        runCatching {
+            if (!lifecycleCallbacksRegistered) {
+                lifecycleCallbacksRegistered = true
+                activity.application.registerActivityLifecycleCallbacks(object : android.app.Application.ActivityLifecycleCallbacks {
+                    override fun onActivityStarted(a: Activity) {
+                        startedCount++
+                        if (startedCount > 0) applyUiForeground(true)
+                    }
+                    override fun onActivityStopped(a: Activity) {
+                        startedCount = maxOf(0, startedCount - 1)
+                        if (startedCount == 0) applyUiForeground(false)
+                    }
+                    override fun onActivityCreated(a: Activity, s: android.os.Bundle?) {}
+                    override fun onActivityResumed(a: Activity) {}
+                    override fun onActivityPaused(a: Activity) {}
+                    override fun onActivitySaveInstanceState(a: Activity, outState: android.os.Bundle) {}
+                    override fun onActivityDestroyed(a: Activity) {}
+                })
+            }
+            // 插件晚于 Activity onResume 加载时会错过初始回调，直接从 Lifecycle 当前态补齐。
+            val currentState = (activity as? androidx.lifecycle.LifecycleOwner)?.lifecycle?.currentState
+            val fgNow = currentState?.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) == true
+            startedCount = if (fgNow) maxOf(1, startedCount) else 0
+            applyUiForeground(fgNow)
+        }
+    }
+
     override fun onResume() {
         super.onResume()
-        LanNotifications.appForeground = true
-        setRustAppRunning(1)
-        LanKeepaliveService.setAppRunning(true)
-        // 前后台状态交给 Rust 统一裁决保活服务的启停（WebView JS 后台会被冻结，不可靠）
-        try { setRustAppForeground(1) } catch (_: UnsatisfiedLinkError) { }
+        applyUiForeground(true)
     }
 
     override fun onPause() {
-        LanNotifications.appForeground = false
-        try { setRustAppForeground(0) } catch (_: UnsatisfiedLinkError) { }
+        applyUiForeground(false)
         super.onPause()
     }
 
     override fun onDestroy(activity: AppCompatActivity) {
         super.onDestroy(activity)
-        LanNotifications.appForeground = false
-        // Activity 销毁后切到原生离线心跳，避免 Rust 残留进程仍被误报为在线。
+        uiFg = false
+        startedCount = 0
+        applyUiForeground(false)
         try { setRustAppRunning(0) } catch (_: UnsatisfiedLinkError) { }
-        LanKeepaliveService.setAppRunning(false)
-        // The plugin can outlive temporary Activity destruction when Android restores the task.
     }
 
     private external fun setRustAppRunning(running: Int)
@@ -292,13 +344,20 @@ class LanKeepalivePlugin(private val activity: Activity) : Plugin(activity) {
             putExtra(LanKeepaliveService.EXTRA_HTTP_PORT, args.httpPort)
             putExtra(LanKeepaliveService.EXTRA_APP_RUNNING, args.appRunning)
         }
-        LanKeepaliveService.setAppRunning(args.appRunning)
         try {
             ContextCompat.startForegroundService(activity, intent)
             invoke.resolve()
         } catch (e: Exception) {
             invoke.reject("启动前台服务失败: ${e.message}")
         }
+    }
+
+    @Command
+    fun set_keepalive_config(invoke: Invoke) {
+        val args = invoke.parseArgs(KeepaliveConfigArgs::class.java)
+        activity.getSharedPreferences("jc_lan_keepalive", Context.MODE_PRIVATE)
+            .edit().putBoolean("keepalive_bg_enabled", args.bgEnabled).apply()
+        invoke.resolve()
     }
 
     @Command
@@ -319,10 +378,82 @@ class LanKeepalivePlugin(private val activity: Activity) : Plugin(activity) {
 
     @Command
     fun is_active(invoke: Invoke) {
-        // Tauri Android 的 resolve 只接受 JSObject，不能传 Boolean
+        // 服务位于独立 :lankeepalive 进程，主进程静态布尔值 running 不可靠，按系统运行中服务查询。
         val result = JSObject()
-        result.put("active", LanKeepaliveService.running)
+        result.put("active", keepaliveServiceRunning())
         invoke.resolve(result)
+    }
+
+    private fun keepaliveServiceRunning(): Boolean = try {
+        val am = activity.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+        am?.getRunningServices(100)?.any { it.service.className == LanKeepaliveService::class.java.name } == true
+    } catch (_: Exception) { LanKeepaliveService.running }
+
+    /** 「后台离线接收」菜单用：系统侧真实状态（通知授权 / 电池优化白名单 / 保活服务是否在跑） */
+    @Command
+    fun background_status(invoke: Invoke) {
+        val result = JSObject()
+        try {
+            val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            result.put("notificationsGranted", backgroundNotificationsGranted())
+            result.put("batteryOptimizationIgnored", pm?.isIgnoringBatteryOptimizations(activity.packageName) ?: true)
+            result.put("serviceActive", keepaliveServiceRunning())
+            invoke.resolve(result)
+        } catch (e: Exception) {
+            invoke.reject("查询后台状态失败: ${e.message}")
+        }
+    }
+
+    /**
+     * 申请电池优化白名单：优先弹系统「允许忽略电池优化」授权弹窗；
+     * 弹窗不可用（部分 ROM 屏蔽）时依次回退到系统电池优化列表页 / 应用详情页，
+     * 保证用户总能进入对应的系统设置页。已加入白名单时直接返回 shown=false。
+     */
+    @Command
+    fun request_battery_exemption(invoke: Invoke) {
+        val result = JSObject()
+        try {
+            val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            if (pm?.isIgnoringBatteryOptimizations(activity.packageName) == true) {
+                result.put("shown", false)
+                result.put("batteryOptimizationIgnored", true)
+                invoke.resolve(result)
+                return
+            }
+            val candidates = mutableListOf<Intent>()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                candidates += Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                    .setData(Uri.parse("package:${activity.packageName}"))
+                // MIUI 省电策略页（无标准弹窗时直达本应用的省电设置）
+                if (Build.MANUFACTURER.equals("xiaomi", ignoreCase = true) ||
+                    Build.BRAND.equals("redmi", ignoreCase = true)) {
+                    val appLabel = try {
+                        activity.applicationInfo.loadLabel(activity.packageManager).toString()
+                    } catch (_: Exception) { "JC Shell" }
+                    candidates += Intent().setClassName(
+                        "com.miui.securitycenter",
+                        "com.miui.powerkeeper.ui.HiddenAppsConfigActivity"
+                    ).putExtra("package_name", activity.packageName)
+                        .putExtra("package_label", appLabel)
+                }
+                candidates += Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+            }
+            candidates += Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                .setData(Uri.parse("package:${activity.packageName}"))
+            for (intent in candidates) {
+                try {
+                    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    activity.startActivity(intent)
+                    result.put("shown", true)
+                    result.put("batteryOptimizationIgnored", false)
+                    invoke.resolve(result)
+                    return
+                } catch (_: Exception) { }
+            }
+            invoke.reject("无法打开电池优化白名单设置页")
+        } catch (e: Exception) {
+            invoke.reject("打开电池优化白名单设置失败: ${e.message}")
+        }
     }
 
     /** 获取真实设备名：优先用户设置的蓝牙名，其次设备型号 */
@@ -764,21 +895,55 @@ class LanKeepalivePlugin(private val activity: Activity) : Plugin(activity) {
             writePublicDownload(file, file.name, mime)
             publicDir
         } catch (_: Exception) {
-            // 复制失败（如存储已满、权限被拒）时退回原目录，至少别把功能整死。
-            if (publicDir.isDirectory) publicDir else null
+            // 复制失败（如未授予存储权限、存储已满）时返回 null 让上层打开文件真正所在的私有目录，
+            // 不能返回 publicDir（目录存在但里面没有这份文件，用户会以为打开了错误位置）。
+            null
         }
     }
 
     /** 直接拉起文件管理器浏览指定目录；成功返回 true */
     private fun openDirectory(dir: File): Boolean {
-        val managers = listOf(
-            "com.huawei.hidisk", "com.android.documentsui", "com.android.filemanager",
-            "com.android.fileexplorer", "com.mi.android.globalFileexplorer",
-            "com.oplus.filemanager", "com.coloros.filemanager",
-            "com.sec.android.app.myfiles", "com.mediatek.filemanager"
-        )
-        // 必须显式指定文件管理器包名：否则兼容层会弹「选择打开方式」，
-        // 用户选到播放器/编辑器时就变成打开该文件本身，而不是打开所在目录。
+        // Android 7+ 默认禁止把 file:// URI 跨进程暴露给其他应用（FileUriExposedException）；
+        // MIUI 原生文件管理按 file:// 目录路径字符串定位目录（文档 URI 实测只落在根目录），
+        // 这里关闭 file:// 的 StrictMode 崩溃开关，仅用于目录浏览。
+        disableFileUriExposure()
+        val isMiui = Build.MANUFACTURER.equals("xiaomi", ignoreCase = true) ||
+            Build.BRAND.equals("redmi", ignoreCase = true)
+        val managers = if (isMiui) {
+            listOf(
+                "com.mi.android.globalFileexplorer", "com.android.fileexplorer",
+                "com.huawei.hidisk", "com.android.filemanager",
+                "com.oplus.filemanager", "com.coloros.filemanager",
+                "com.sec.android.app.myfiles", "com.mediatek.filemanager"
+            )
+        } else {
+            listOf(
+                "com.huawei.hidisk", "com.android.documentsui", "com.android.filemanager",
+                "com.android.fileexplorer", "com.mi.android.globalFileexplorer",
+                "com.oplus.filemanager", "com.coloros.filemanager",
+                "com.sec.android.app.myfiles", "com.mediatek.filemanager"
+            )
+        }
+        // 1) MIUI 原生文件管理：显式指定 FileActivity + file:// 目录路径。
+        //    实测直达目标子目录并停留；而 MIUI DocumentsUI 收到 MIME_TYPE_DIR 起来后会立即 finish，
+        //    startActivity 却不抛异常，表现为「闪一下回到文件互传页面」，所以 MIUI 上不再优先走 DocumentsUI。
+        if (isMiui) {
+            for (pkg in listOf("com.android.fileexplorer", "com.mi.android.globalFileexplorer")) {
+                val fileActivity = Intent(Intent.ACTION_VIEW).apply {
+                    setClassName(pkg, "$pkg.activity.FileActivity")
+                    data = Uri.fromFile(File(dir.absolutePath))
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (tryStartActivity(fileActivity)) return true
+                val tabActivity = Intent(Intent.ACTION_VIEW).apply {
+                    setClassName(pkg, "$pkg.FileExplorerTabActivity")
+                    data = Uri.fromFile(File(dir.absolutePath))
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                if (tryStartActivity(tabActivity)) return true
+            }
+        }
+        // 2) 其他 ROM 文件管理器：SAF 文档目录 URI
         initialDocumentUri(dir)?.let { uri ->
             for (pkg in managers) {
                 val view = Intent(Intent.ACTION_VIEW).apply {
@@ -790,7 +955,7 @@ class LanKeepalivePlugin(private val activity: Activity) : Plugin(activity) {
                 if (tryStartActivity(view)) return true
             }
         }
-        // 兜底：直接拉起常见文件管理器首页（能到「下载」目录），并提示文件位置
+        // 3) 兜底：直接拉起常见文件管理器首页（能到「下载」目录），并提示文件位置
         for (pkg in managers) {
             val launch = try {
                 activity.packageManager.getLaunchIntentForPackage(pkg)
@@ -814,6 +979,14 @@ class LanKeepalivePlugin(private val activity: Activity) : Plugin(activity) {
         true
     } catch (_: Exception) {
         false
+    }
+
+    private fun disableFileUriExposure() {
+        try {
+            android.os.StrictMode::class.java
+                .getMethod("disableDeathOnFileUriExposure")
+                .invoke(null)
+        } catch (_: Exception) { }
     }
 
     /** 目录对应的外部存储文档 URI（供文件管理器定位 / INITIAL_URI 使用） */
@@ -1135,45 +1308,109 @@ class LanKeepalivePlugin(private val activity: Activity) : Plugin(activity) {
      */
     @Command
     fun save_to_downloads(invoke: Invoke) {
-        try {
-            val args = invoke.parseArgs(SaveGalleryArgs::class.java)
-            val src = File(args.path)
-            if (!src.exists()) throw IllegalArgumentException("文件不存在: ${args.path}")
-            val displayName = args.name.ifBlank { src.name }
-            val mime = args.mime.ifBlank { "application/octet-stream" }
-            val uri = writePublicDownload(src, displayName, mime)
-            val result = JSObject()
-            result.put("path", uri.toString())
-            invoke.resolve(result)
-        } catch (e: Exception) {
-            invoke.reject("保存到下载目录失败: ${e.message}")
+        if (needsLegacyWritePermission()) {
+            requestPermissionForAlias("storageWrite", invoke, "onSaveDownloadsStorageResult")
+            return
+        }
+        doSaveToDownloads(invoke)
+    }
+
+    @PermissionCallback
+    fun onSaveDownloadsStorageResult(invoke: Invoke) {
+        if (needsLegacyWritePermission()) {
+            invoke.reject("未授予存储权限，无法写入下载目录。请在系统弹窗中允许「存储」权限，或到 设置 → 应用管理 → JC Shell → 权限管理 中开启存储权限")
+        } else {
+            doSaveToDownloads(invoke)
         }
     }
 
+    private fun doSaveToDownloads(invoke: Invoke) {
+        val args = runCatching { invoke.parseArgs(SaveGalleryArgs::class.java) }.getOrElse {
+            invoke.reject("保存到下载目录失败: 参数解析失败")
+            return
+        }
+        ioExecutor.execute {
+            try {
+                val src = File(args.path)
+                if (!src.isFile) throw IllegalArgumentException("文件不存在: ${args.path}")
+                val displayName = args.name.ifBlank { src.name }
+                val mime = resolveMime(src, args.mime.ifBlank { "application/octet-stream" })
+                val uri = writePublicDownload(src, displayName, mime)
+                val result = JSObject()
+                result.put("path", uri.toString())
+                Handler(Looper.getMainLooper()).post { invoke.resolve(result) }
+            } catch (e: Exception) {
+                Handler(Looper.getMainLooper()).post {
+                    invoke.reject("保存到下载目录失败: ${e.message}")
+                }
+            }
+        }
+    }
+
+    private fun needsLegacyWritePermission(): Boolean =
+        Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+            ContextCompat.checkSelfPermission(activity, android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+            PackageManager.PERMISSION_GRANTED
+
     /**
      * 把图片/视频写入系统相册（MediaStore.Images / MediaStore.Video），返回该条目的 content:// URI。
-     * Android 10+ 走分区存储，无需任何存储权限；9 及以下写公共相册目录后触发媒体扫描。
+     * Android 10+ 走分区存储，无需任何存储权限；9 及以下需先取得 WRITE_EXTERNAL_STORAGE 运行时权限，
+     * 写公共相册目录后触发媒体扫描。
      */
     @Command
     fun save_to_gallery(invoke: Invoke) {
-        try {
-            val args = invoke.parseArgs(SaveGalleryArgs::class.java)
-            val src = File(args.path)
-            if (!src.exists()) throw IllegalArgumentException("文件不存在: ${args.path}")
-            val displayName = args.name.ifBlank { src.name }
-            val mime = resolveMime(src, args.mime)
-            val uri = writePublicMedia(src, displayName, mime)
-            val result = JSObject()
-            result.put("path", uri.toString())
-            invoke.resolve(result)
-        } catch (e: Exception) {
-            invoke.reject("保存到相册失败: ${e.message}")
+        if (needsLegacyWritePermission()) {
+            requestPermissionForAlias("storageWrite", invoke, "onSaveGalleryStorageResult")
+            return
+        }
+        doSaveToGallery(invoke)
+    }
+
+    @PermissionCallback
+    fun onSaveGalleryStorageResult(invoke: Invoke) {
+        if (needsLegacyWritePermission()) {
+            invoke.reject("未授予存储权限，无法保存到相册。请在系统弹窗中允许「存储」权限，或到 设置 → 应用管理 → JC Shell → 权限管理 中开启存储权限")
+        } else {
+            doSaveToGallery(invoke)
+        }
+    }
+
+    private fun doSaveToGallery(invoke: Invoke) {
+        val args = runCatching { invoke.parseArgs(SaveGalleryArgs::class.java) }.getOrElse {
+            invoke.reject("保存到相册失败: 参数解析失败")
+            return
+        }
+        ioExecutor.execute {
+            try {
+                val src = File(args.path)
+                if (!src.isFile) throw IllegalArgumentException("文件不存在: ${args.path}")
+                val displayName = args.name.ifBlank { src.name }
+                val mime = resolveMime(src, args.mime)
+                val uri = writePublicMedia(src, displayName, mime)
+                val result = JSObject()
+                result.put("path", uri.toString())
+                Handler(Looper.getMainLooper()).post { invoke.resolve(result) }
+            } catch (e: Exception) {
+                Handler(Looper.getMainLooper()).post {
+                    invoke.reject("保存到相册失败: ${e.message}")
+                }
+            }
         }
     }
 
     /** 把 src 写入公共相册目录（图片 Pictures/JC Shell、视频 Movies/JC Shell），返回公开 URI */
-    private fun writePublicMedia(src: File, displayName: String, mime: String): Uri {
-        val isVideo = mime.startsWith("video/")
+    private fun writePublicMedia(src: File, displayName: String, rawMime: String): Uri {
+        val extMime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(src.extension.lowercase()).orEmpty()
+        // 防止视频因调用方兜底传了 image/jpeg 被写进 Pictures 目录：以扩展名探测出的 video/* 兜底纠正
+        val isVideo = rawMime.startsWith("video/") || extMime.startsWith("video/")
+        val mime = when {
+            isVideo && rawMime.startsWith("video/") -> rawMime
+            isVideo && extMime.isNotBlank() -> extMime
+            isVideo -> "video/mp4"
+            rawMime.startsWith("image/") -> rawMime
+            extMime.isNotBlank() -> extMime
+            else -> "image/jpeg"
+        }
         val collection = if (isVideo) {
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         } else {
@@ -1343,6 +1580,31 @@ class LanKeepalivePlugin(private val activity: Activity) : Plugin(activity) {
                 == PackageManager.PERMISSION_GRANTED)
     }
 
+    @Command
+    fun open_autostart_settings(invoke: Invoke) {
+        val candidates = listOf(
+            Intent().setClassName(
+                "com.miui.securitycenter",
+                "com.miui.permcenter.autostart.AutoStartManagementActivity"
+            ),
+            Intent("miui.intent.action.APP_PERM_EDITOR").setClassName(
+                "com.miui.securitycenter",
+                "com.miui.permcenter.permissions.PermissionsEditorActivity"
+            ).putExtra("extra_pkgname", activity.packageName),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS)
+                .setData(Uri.parse("package:${activity.packageName}"))
+        )
+        for (intent in candidates) {
+            try {
+                intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                activity.startActivity(intent)
+                invoke.resolve()
+                return
+            } catch (_: Exception) { }
+        }
+        invoke.reject("无法打开自启动设置页")
+    }
+
     private fun continueBackgroundSetup(invoke: Invoke) {
         val result = JSObject()
         try {
@@ -1362,8 +1624,24 @@ class LanKeepalivePlugin(private val activity: Activity) : Plugin(activity) {
                 }
                 activity.startActivity(intent)
             }
+            // 立即确保原生离线接收器（独立进程）已拉起，覆盖 App 冷启动后用户直接进入设置页的场景。
+            val prefs = activity.getSharedPreferences("jc_lan_keepalive", Context.MODE_PRIVATE)
+            val sharedDir = prefs.getString("shared_dir", "").orEmpty()
+                .ifBlank { LanUiState.sharedDir(activity) }
+            val serviceIntent = Intent(activity, LanKeepaliveService::class.java).apply {
+                action = LanKeepaliveService.ACTION_START
+                putExtra(LanKeepaliveService.EXTRA_SHARED_DIR, sharedDir)
+                putExtra(LanKeepaliveService.EXTRA_HTTP_PORT, LanKeepaliveService.DEFAULT_NATIVE_PORT)
+            }
+            runCatching { ContextCompat.startForegroundService(activity, serviceIntent) }
+
+            val batteryIgnored = pm?.isIgnoringBatteryOptimizations(activity.packageName) ?: true
             result.put("done", true)
             result.put("notificationsGranted", backgroundNotificationsGranted())
+            result.put("batteryOptimizationIgnored", batteryIgnored)
+            result.put("isMiui", Build.MANUFACTURER.equals("xiaomi", ignoreCase = true) ||
+                Build.BRAND.equals("redmi", ignoreCase = true) ||
+                !getSystemProperty("ro.miui.ui.version.name").isNullOrBlank())
             invoke.resolve(result)
         } catch (e: Exception) {
             result.put("done", false)
@@ -1371,6 +1649,12 @@ class LanKeepalivePlugin(private val activity: Activity) : Plugin(activity) {
             invoke.resolve(result)
         }
     }
+
+    private fun getSystemProperty(key: String): String? = try {
+        val clazz = Class.forName("android.os.SystemProperties")
+        val method = clazz.getMethod("get", String::class.java)
+        method.invoke(null, key) as? String
+    } catch (_: Exception) { null }
 
     /** 按需请求权限：直接弹系统授权框 */
     @Command
@@ -1543,13 +1827,27 @@ class LanKeepalivePlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     /** 图片 + 视频混合选择：GET_CONTENT 是唯一被所有 ROM 支持的混合入口。 */
-    private fun buildMixedMediaIntent(): Intent =
-        Intent(Intent.ACTION_GET_CONTENT).apply {
+    private fun buildMixedMediaIntent(): Intent {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            // Android 12 及以下 ACTION_GET_CONTENT + */* 会被文件管理器接管而不是相册；
+            // 显式指定系统相册处理 ACTION_PICK（MIUI PickGalleryActivity 支持图片/视频网格）。
+            val gallery = Intent(Intent.ACTION_PICK, MediaStore.Images.Media.EXTERNAL_CONTENT_URI).apply {
+                type = "*/*"
+                putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
+            }
+            galleryPackage(gallery)?.let {
+                gallery.setPackage(it)
+                return gallery
+            }
+        }
+        return Intent(Intent.ACTION_GET_CONTENT).apply {
             type = "*/*"
             addCategory(Intent.CATEGORY_OPENABLE)
             putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
             putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*", "video/*"))
         }
+    }
 
     /** 拍照落盘的目标路径：Activity 回调时用来校验文件是否真的写出来了 */
     private var pendingPhotoPath: String? = null

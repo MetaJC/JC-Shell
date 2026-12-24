@@ -5,15 +5,28 @@ package app.tauri.lankeepalive
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import androidx.core.content.ContextCompat
 
 class LanBootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != Intent.ACTION_BOOT_COMPLETED &&
-            intent.action != "android.intent.action.QUICKBOOT_POWERON"
+        val action = intent.action ?: return
+        if (action != Intent.ACTION_BOOT_COMPLETED &&
+            action != "android.intent.action.QUICKBOOT_POWERON" &&
+            action != Intent.ACTION_MY_PACKAGE_REPLACED
         ) return
-        // 开机不再无条件拉起前台服务：否则用户还没打开 App，通知栏就常驻一条通知，
-        // 且容易触发 FGS 契约超时导致冷启动闪退。用户打开过一次 App 后，
-        // 正常的前后台切换仍会按「后台保活」开关自动启停服务。
-        // 保留该 receiver 仅为了后续按用户偏好恢复开机自启，当前刻意不启动服务。
+
+        val prefs = context.getSharedPreferences("jc_lan_keepalive", Context.MODE_PRIVATE)
+        if (!prefs.getBoolean("keepalive_bg_enabled", true)) return
+
+        val sharedDir = prefs.getString("shared_dir", "").orEmpty()
+            .ifBlank { LanUiState.sharedDir(context) }
+        val serviceIntent = Intent(context, LanKeepaliveService::class.java).apply {
+            setAction(LanKeepaliveService.ACTION_START)
+            putExtra(LanKeepaliveService.EXTRA_SHARED_DIR, sharedDir)
+            putExtra(LanKeepaliveService.EXTRA_HTTP_PORT, LanKeepaliveService.DEFAULT_NATIVE_PORT)
+            putExtra(LanKeepaliveService.EXTRA_APP_RUNNING, false)
+        }
+        // 开机/覆盖安装自启可能被国产 ROM 后台启动策略拦截，失败时静默忽略（下次打开 App 会自愈拉起）。
+        runCatching { ContextCompat.startForegroundService(context, serviceIntent) }
     }
 }

@@ -15,7 +15,7 @@
 -->
 
 <template>
-  <!-- 终端右下角悬浮快捷操作：AI Agent / 清屏或精简模式 / 仪表盘（移动端） / 快捷设置 / 全屏 / 重连 -->
+  <!-- 终端右下角悬浮快捷操作：中断 / AI Agent / 清屏或精简模式 / 仪表盘（移动端） / 快捷设置 / 全屏 / 重连 -->
   <div class="term-quick-actions">
     <!-- 启动引导提示：指向 AI Agent 按钮；浮层独立于半透明按钮组，保持完全不透明 -->
     <div v-if="showAgentTip && !settingsOpen" class="qa-tip" @click="hideAgentTip">
@@ -85,6 +85,16 @@
     </div>
 
     <div class="qa-buttons">
+      <button
+        v-if="isMobile"
+        class="qa-btn qa-interrupt"
+        :disabled="!interruptAvailable"
+        title="发送 Ctrl+C，中断当前命令或 Agent 任务"
+        aria-label="中断当前命令（Ctrl+C）"
+        @click="emit('interrupt')"
+      >
+        <el-icon><CircleClose /></el-icon>
+      </button>
       <button
         class="qa-btn"
         :class="{ 'qa-active qa-agent-on': agent }"
@@ -188,7 +198,7 @@
  * 按钮数量受控，避免遮挡终端内容。
  */
 import { ref, onMounted, onBeforeUnmount, watch } from 'vue'
-import { Fold, Expand, FullScreen, RefreshRight, MagicStick, Odometer, Setting } from '@element-plus/icons-vue'
+import { CircleClose, Fold, Expand, FullScreen, RefreshRight, MagicStick, Odometer, Setting } from '@element-plus/icons-vue'
 import { CAP, isMobileWebview } from '@/utils/platform'
 import { useAppStore } from '@/stores/app'
 import { useSettingsStore } from '@/stores/settings'
@@ -203,6 +213,8 @@ const props = defineProps<{
   fullscreen: boolean
   /** 当前激活终端是否已断连（重连按钮高亮提示） */
   disconnected: boolean
+  /** 当前激活终端是否可发送输入 */
+  interruptAvailable: boolean
 }>()
 
 const emit = defineEmits<{
@@ -210,6 +222,7 @@ const emit = defineEmits<{
   (e: 'toggle-zen'): void
   (e: 'toggle-fullscreen'): void
   (e: 'reconnect'): void
+  (e: 'interrupt'): void
   /** 清屏（移动端扫把按钮）：清空当前终端显示内容 */
   (e: 'clear'): void
   /** 打开设备仪表盘（移动端：替代原底部导航入口） */
@@ -397,6 +410,16 @@ watch(() => appStore.terminalBgColor, (c) => {
 .qa-btn:hover {
   background: var(--jc-bg-hover);
   color: var(--jc-text);
+}
+.qa-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.4;
+}
+.qa-btn.qa-interrupt:not(:disabled) {
+  color: var(--jc-danger, #dc2626);
+}
+@media (pointer: coarse) {
+  .qa-btn.qa-interrupt { width: 40px; height: 40px; }
 }
 /* 已生效态（精简模式/全屏开启中）：强调色描边 */
 .qa-btn.qa-active {

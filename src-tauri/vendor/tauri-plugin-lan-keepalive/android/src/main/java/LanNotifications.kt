@@ -47,12 +47,15 @@ object LanNotifications {
     }
 
     fun isAppForeground(context: Context): Boolean {
+        // 优先读 UI 进程跨进程共享的活跃标记：在独立 :lankeepalive 进程里，ActivityManager
+        // 查到的是服务自身进程（前台服务优先级），无法代表界面是否在前台，且 MIUI 偶发进程 adj 滞后。
+        if (LanUiState.isForeground(context)) return true
+        if (appForeground) return false
         val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-            ?: return appForeground
+            ?: return false
         val state = manager.runningAppProcesses?.firstOrNull { it.pid == Process.myPid() }
-            ?: return appForeground
-        return state.importance <= ActivityManager.RunningAppProcessInfo.IMPORTANCE_VISIBLE &&
-            state.importance != ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND_SERVICE
+            ?: return false
+        return state.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
     }
 
     fun post(context: Context, title: String, body: String, deepLink: String, requestCode: Int) {

@@ -36,6 +36,7 @@
         :kind="tab.kind"
         :connected="tab.connected"
         :agent-mode="agentStore.isEnabled(tab.id)"
+        :gpu-renderer-active="active"
         class="absolute inset-0"
         @reconnect="emit('reconnect')"
         @agent-submit="(prompt: string) => emit('agent-submit', prompt)"

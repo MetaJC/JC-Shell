@@ -32,7 +32,7 @@
  * Agent 模式：输入本地缓冲 + 手工回显；回车时区分命令与自然语言——
  * 命令直接移交真实 shell 执行（Tab 补全/历史/编辑全部原生），自然语言才发给大模型。
  */
-import { onBeforeUnmount, onMounted, ref, watch, computed } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch, computed, nextTick } from 'vue'
 import { Terminal } from '@xterm/xterm'
 import { FitAddon } from '@xterm/addon-fit'
 import { WebLinksAddon } from '@xterm/addon-web-links'
@@ -65,9 +65,13 @@ interface Props {
   connected?: boolean
   /** AI Agent 模式：开启时键盘输入不进 shell，回车提交自然语言指令 */
   agentMode?: boolean
+  /** 当前标签是否选中；移动端据此限制 WebGL 上下文数量 */
+  gpuRendererActive?: boolean
 }
 
-const props = withDefaults(defineProps<Props>(), { sessionId: '', kind: 'ssh', connected: false, agentMode: false })
+const props = withDefaults(defineProps<Props>(), {
+  sessionId: '', kind: 'ssh', connected: false, agentMode: false, gpuRendererActive: true
+})
 
 const emit = defineEmits<{
   (e: 'reconnect'): void
@@ -967,6 +971,9 @@ let touchV = 0
 /** 未满一行的滚动余量（px）：`scrollLines` 只接受整数行，余量留到下次累计 */
 let scrollRemainderPx = 0
 let flingRaf = 0
+/** 合并同一帧内的触摸位移，避免高频 touchmove 反复触发 xterm 滚动更新 */
+let touchScrollRaf = 0
+let queuedTouchScrollPx = 0
 
 /** 单元格高度（px）：像素位移 → 行数 的换算基准 */
 function cellHeightPx(): number {
@@ -984,6 +991,27 @@ function scrollByPx(px: number): void {
   if (lines === 0) return
   scrollRemainderPx -= lines * rh
   term.scrollLines(-lines)
+}
+
+function flushTouchScroll(): void {
+  if (touchScrollRaf) cancelAnimationFrame(touchScrollRaf)
+  touchScrollRaf = 0
+  if (queuedTouchScrollPx !== 0) {
+    const px = queuedTouchScrollPx
+    queuedTouchScrollPx = 0
+    scrollByPx(px)
+  }
+}
+
+function queueTouchScroll(px: number): void {
+  queuedTouchScrollPx += px
+  if (touchScrollRaf) return
+  touchScrollRaf = requestAnimationFrame(() => {
+    touchScrollRaf = 0
+    const pending = queuedTouchScrollPx
+    queuedTouchScrollPx = 0
+    scrollByPx(pending)
+  })
 }
 
 function cancelFling(): void {
@@ -1014,6 +1042,7 @@ function startFling(v0: number): void {
 
 function onTermTouchStart(e: TouchEvent): void {
   if (!isMobile || !term) return
+  flushTouchScroll()
   cancelFling()
   scrollRemainderPx = 0
   touchActive = false
@@ -1050,7 +1079,7 @@ function onTermTouchMove(e: TouchEvent): void {
   touchV = touchV * 0.4 + (dy / dt) * 0.6
   touchLastY = t.clientY
   touchLastT = now
-  scrollByPx(dy)
+  queueTouchScroll(dy)
 }
 
 function onTermTouchEnd(): void {
@@ -1059,8 +1088,19 @@ function onTermTouchEnd(): void {
   const axis = touchAxis
   touchAxis = ''
   if (axis !== 'v') return
+  flushTouchScroll()
   if (Math.abs(touchV) >= FLING_MIN_V) startFling(touchV)
   touchV = 0
+}
+
+function onTermTouchCancel(): void {
+  if (!touchActive) return
+  flushTouchScroll()
+  cancelFling()
+  touchActive = false
+  touchAxis = ''
+  touchV = 0
+  scrollRemainderPx = 0
 }
 
 /**
@@ -1096,7 +1136,7 @@ function checkBottomOccupied() {
  */
 let occupiedTimer: ReturnType<typeof setInterval> | null = null
 function startBottomOccupiedLoop(): void {
-  if (occupiedTimer) return
+  if (occupiedTimer || (isMobile && !props.gpuRendererActive)) return
   // 用 setInterval 而非 rAF：rAF 循环若 checkBottomOccupied 抛一次异常就永久停摆；
   // 轮询 + try/catch 保证异常不影响下一次。
   occupiedTimer = setInterval(() => {
@@ -1118,6 +1158,7 @@ function stopBottomOccupiedLoop(): void {
 let occupiedRaf = 0
 function scheduleBottomOccupied(): void {
   if (!isMobile) { checkBottomOccupied(); return }
+  if (!props.gpuRendererActive) return
   if (occupiedRaf) return
   occupiedRaf = requestAnimationFrame(() => {
     occupiedRaf = 0
@@ -1139,11 +1180,9 @@ function cancelScheduledOccupied(): void {
  *   不会出现整块终端空白。
  */
 function enableGpuRenderer(): void {
-  if (!term) return
-  // 移动端禁用 WebGL（见 CAP.gpuTerminalRenderer 说明）：Android/iOS WebView 上
-  // WebGL 上下文数量有限、易丢失，且容器在 display:none 期间尺寸为 0，
-  // 会导致终端画布变黑且后续新建终端也黑。移动端回退到 xterm 默认 DOM 渲染器。
-  if (!CAP.gpuTerminalRenderer()) return
+  if (!term || !CAP.gpuTerminalRenderer() || webglAddon) return
+  if (isMobile && !props.gpuRendererActive) return
+  if (!containerRef.value?.clientWidth || !containerRef.value.clientHeight) return
   try {
     const addon = new WebglAddon()
     addon.onContextLoss(() => {
@@ -1155,6 +1194,12 @@ function enableGpuRenderer(): void {
   } catch {
     webglAddon = null
   }
+}
+
+function disableGpuRenderer(): void {
+  if (!webglAddon) return
+  webglAddon.dispose()
+  webglAddon = null
 }
 
 /** 视口是否跟随光标：用户主动翻历史后置 false，敲键/粘贴后重新跟随 */
@@ -1309,12 +1354,13 @@ onMounted(() => {
   term.loadAddon(serializeAddon)
   term.loadAddon(new WebLinksAddon())
   term.open(containerRef.value)
-  // 必须在 open 之后加载渲染器插件（插件依赖 terminal 元素与字符度量）
-  enableGpuRenderer()
+  // 必须在 open 之后加载渲染器插件（插件依赖 terminal 元素与字符度量）。
+  // 移动端仅为当前选中且已有可见尺寸的终端创建 WebGL 上下文。
+  if (!isMobile || props.gpuRendererActive) enableGpuRenderer()
   resize()
   term.onData(handleData)
   // 每次重绘复核状态条占用：输出渲染 / 清屏 / 切主题都会走到这里
-  term.onRender(() => checkBottomOccupied())
+  term.onRender(() => scheduleBottomOccupied())
   // 视口回到缓冲末尾 → 重新跟随光标；用户翻进历史 → 暂停跟随（不再抢视口）
   term.onScroll(() => {
     if (!term) return
@@ -1329,7 +1375,7 @@ onMounted(() => {
   term.onWriteParsed(() => {
     if (term && followCursor && !isCursorVisible()) term.scrollToBottom()
     // 写入（含光标重绘）常早于 onRender 落地，这里补一次判定，避免状态条多压一帧
-    checkBottomOccupied()
+    scheduleBottomOccupied()
   })
   term.onBell(() => { if (settings.settings.bellAlert) playBell() })
   // 选区变化：缓存选区文本 + 选区稳定后兜底自动复制（见 onSelectionChanged）
@@ -1342,7 +1388,7 @@ onMounted(() => {
     // touchmove 必须非被动：竖向手势要 preventDefault 阻止浏览器默认滚动
     containerRef.value.addEventListener('touchmove', onTermTouchMove, { passive: false })
     containerRef.value.addEventListener('touchend', onTermTouchEnd, { passive: true })
-    containerRef.value.addEventListener('touchcancel', onTermTouchEnd, { passive: true })
+    containerRef.value.addEventListener('touchcancel', onTermTouchCancel, { passive: true })
   }
   // 轮询兜底：保证「底行有文字 → 状态条必隐藏」不发生偶发漏判
   startBottomOccupiedLoop()
@@ -1350,7 +1396,10 @@ onMounted(() => {
   // 移动端软键盘弹起/收起：保光标可见 + 恢复原视口（桌面端安装为空操作，监听无害）
   document.addEventListener(KB_TOGGLE_EVENT, onKbToggle)
 
-  resizeObserver = new ResizeObserver(() => resize())
+  resizeObserver = new ResizeObserver(() => {
+    resize()
+    if (isMobile && props.gpuRendererActive && !webglAddon) enableGpuRenderer()
+  })
   resizeObserver.observe(containerRef.value)
 })
 
@@ -1368,15 +1417,17 @@ onBeforeUnmount(() => {
   document.removeEventListener(KB_TOGGLE_EVENT, onKbToggle)
   // 触摸滚动：停掉未完成的惯性并摘掉监听
   cancelFling()
+  if (touchScrollRaf) cancelAnimationFrame(touchScrollRaf)
+  touchScrollRaf = 0
+  queuedTouchScrollPx = 0
   containerRef.value?.removeEventListener('touchstart', onTermTouchStart)
   containerRef.value?.removeEventListener('touchmove', onTermTouchMove)
   containerRef.value?.removeEventListener('touchend', onTermTouchEnd)
-  containerRef.value?.removeEventListener('touchcancel', onTermTouchEnd)
+  containerRef.value?.removeEventListener('touchcancel', onTermTouchCancel)
   containerRef.value?.removeEventListener('wheel', onWheelWithCtrl, { capture: true } as EventListenerOptions)
   resizeObserver?.disconnect()
   // 先释放渲染器插件，再销毁终端：避免 WebGL 上下文残留（Android WebView 上下文数量有限）
-  webglAddon?.dispose()
-  webglAddon = null
+  disableGpuRenderer()
   fitAddon?.dispose()
   serializeAddon?.dispose()
   term?.dispose()
@@ -1387,6 +1438,22 @@ onBeforeUnmount(() => {
 })
 
 watch(() => props.tabId, () => resize())
+watch(() => props.gpuRendererActive, async (active) => {
+  if (!isMobile || !CAP.gpuTerminalRenderer()) return
+  if (!active) {
+    disableGpuRenderer()
+    stopBottomOccupiedLoop()
+    return
+  }
+  await nextTick()
+  resize()
+  enableGpuRenderer()
+  startBottomOccupiedLoop()
+  scheduleBottomOccupied()
+  if (term) {
+    try { term.refresh(0, Math.max(0, term.rows - 1)) } catch { /* renderer may have been disposed */ }
+  }
+})
 watch(() => props.sessionId, (sid) => {
   // 换会话：命令探测缓存与影子行作废（上一个环境的命令不一定存在）
   probeCache.clear()
@@ -1477,6 +1544,12 @@ watch(() => settings.settings, () => {
 }, { deep: true })
 
 defineExpose({
+  /** 手机快捷操作触发 Ctrl+C，复用 Shell / Agent 统一输入处理 */
+  interrupt: () => {
+    if (!term || !props.connected || !props.sessionId) return
+    if (term.hasSelection()) term.clearSelection()
+    handleData('\x03')
+  },
   /** 写入会话输出：先擦除幽灵提示避免字符残留，输出停顿后再复现 */
   write: (text: string) => {
     if (!term) return

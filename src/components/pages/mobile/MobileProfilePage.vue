@@ -42,12 +42,30 @@
     <!-- ===== 分组长列表（分组只做视觉切分，不参与交互） ===== -->
     <div v-for="group in groups" :key="group.title" class="m-group">
       <div class="m-group__title">{{ group.title }}</div>
-      <button v-for="cell in group.cells" :key="cell.key" class="m-cell" @click="cell.onClick">
+      <div
+        v-for="cell in group.cells"
+        :key="cell.key"
+        class="m-cell"
+        role="button"
+        tabindex="0"
+        @click="cell.onClick"
+        @keydown.enter.prevent="cell.onClick"
+      >
         <el-icon :size="18" class="m-cell__icon"><component :is="cell.icon" /></el-icon>
         <span class="m-cell__label">{{ cell.label }}</span>
-        <span v-if="cell.value" class="m-cell__value">{{ cell.value }}</span>
-        <el-icon :size="14" class="m-cell__arrow"><ArrowRight /></el-icon>
-      </button>
+        <el-switch
+          v-if="cell.switch"
+          class="m-cell__switch"
+          :model-value="cell.switch.checked"
+          :loading="cell.switch.loading"
+          @click.stop
+          @change="onSwitchChange(cell, $event)"
+        />
+        <template v-else>
+          <span v-if="cell.value" class="m-cell__value" :class="{ 'm-cell__value--warn': cell.valueWarn }">{{ cell.value }}</span>
+          <el-icon :size="14" class="m-cell__arrow"><ArrowRight /></el-icon>
+        </template>
+      </div>
     </div>
 
     <!-- 登录态错误提示（验证码超时 / 网络失败等，由 auth store 统一给出文案）。
@@ -91,7 +109,7 @@
  *  2. 依赖桌面独立窗口的入口（个人中心 / 邀请得积分）用 CAP.multiWindow() 门控 ——
  *     Tauri Android 上所有窗口同处一个 Activity 视图栈，独立窗口会永久盖住主窗口。
  */
-import { computed, defineComponent, h, onActivated, onMounted, ref, markRaw, watch, type Component } from 'vue'
+import { computed, defineComponent, h, onActivated, onMounted, onUnmounted, ref, markRaw, watch, type Component } from 'vue'
 import { invoke } from '@/api'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -101,6 +119,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useAppStore, type ThemeMode } from '@/stores/app'
 import { useI18nStore, type Locale } from '@/stores/i18n'
 import { useUpdateStore } from '@/stores/update'
+import { useSettingsStore } from '@/stores/settings'
 import { openSettings } from '@/composables/useSettingsOpener'
 import { lockAppIfPossible } from '@/composables/useLockApp'
 import {
@@ -116,6 +135,14 @@ interface ProfileCell {
   icon: Component
   /** 右侧补充说明（如当前主题 / 语言），无则不显示 */
   value?: string
+  /** 右侧说明用警示色（如未加入电池优化白名单） */
+  valueWarn?: boolean
+  /** 右侧开关（后台离线接收）：存在时替代「说明文字 + 箭头」 */
+  switch?: {
+    checked: boolean
+    loading?: boolean
+    onChange: (next: boolean) => void
+  }
   onClick: () => void
 }
 interface ProfileGroup {
@@ -247,8 +274,167 @@ async function onNotifyCell(): Promise<void> {
   if (ok) ElMessage.success(t('profile.notify.enabled'))
 }
 
-onMounted(() => { void refreshNotif() })
-onActivated(() => { void refreshNotif() })
+// ===== 后台离线接收（开关 + 权限/白名单引导） =====
+const settingsStore = useSettingsStore()
+/** 用户设置：「切到后台后保持互传连接」 */
+const keepaliveOn = computed(() => settingsStore.settings.keepaliveInBackground)
+const keepaliveBusy = ref(false)
+
+interface BackgroundStatus {
+  notificationsGranted: boolean
+  batteryOptimizationIgnored: boolean
+  serviceActive?: boolean
+}
+/** 系统侧真实状态（通知授权 + 电池优化白名单），用于状态提示与开关引导 */
+const bgStatus = ref<BackgroundStatus | null>(null)
+/** 刚发起过白名单授权，回到应用时若仍未加入则提醒一次 */
+let whitelistReturnPending = false
+
+async function refreshBackgroundStatus(): Promise<void> {
+  try {
+    bgStatus.value = await invoke<BackgroundStatus>('lan_background_status')
+  } catch {
+    bgStatus.value = null
+  }
+}
+
+const keepaliveValue = computed(() => {
+  if (!keepaliveOn.value) return t('profile.notify.keepaliveOff')
+  const st = bgStatus.value
+  if (!st) return ''
+  if (!st.notificationsGranted) return t('profile.notify.keepaliveNeedNotif')
+  if (!st.batteryOptimizationIgnored) return t('profile.notify.keepaliveNeedWhitelist')
+  return t('profile.notify.keepaliveOn')
+})
+const keepaliveValueWarn = computed(() => {
+  if (!keepaliveOn.value || !bgStatus.value) return false
+  return !bgStatus.value.notificationsGranted || !bgStatus.value.batteryOptimizationIgnored
+})
+
+function onSwitchChange(cell: ProfileCell, val: boolean | string | number): void {
+  cell.switch?.onChange(Boolean(val))
+}
+
+/**
+ * 开启前的系统前提：通知权限 → 电池优化白名单。
+ *  - 缺通知权限：先弹系统权限框，被拒则跳系统通知设置页；
+ *  - 未加入白名单：调起系统「忽略电池优化」授权弹窗，不支持时由原生回退到对应设置页。
+ * 返回 false 表示通知权限没拿到，不应把开关置为开启。
+ */
+async function ensureKeepalivePrerequisites(): Promise<boolean> {
+  await refreshNotif()
+  if (notifGranted.value !== true) {
+    const ok = await requestNotificationAccess()
+    notifGranted.value = ok ? true : await refreshNotificationPermission()
+    if (!ok) {
+      ElMessage.warning(t('profile.notify.keepaliveNeedNotifHint'))
+      return false
+    }
+  }
+  await refreshBackgroundStatus()
+  if (bgStatus.value && !bgStatus.value.batteryOptimizationIgnored) {
+    try {
+      const r = await invoke<{ shown?: boolean }>('lan_request_battery_exemption')
+      if (r?.shown) {
+        whitelistReturnPending = true
+        ElMessage.info(t('profile.notify.keepaliveWhitelistHint'))
+      }
+    } catch (e: any) {
+      ElMessage.warning(String(e?.message || e))
+      return false
+    }
+  }
+  return true
+}
+
+async function applyKeepaliveSetting(next: boolean): Promise<void> {
+  settingsStore.settings.keepaliveInBackground = next
+  try {
+    await invoke('lan_keepalive_config', { bgEnabled: next })
+  } catch (e: any) {
+    ElMessage.warning(String(e?.message || e))
+  }
+  void refreshBackgroundStatus()
+}
+
+async function onKeepaliveToggle(next: boolean): Promise<void> {
+  if (keepaliveBusy.value || next === keepaliveOn.value) return
+  keepaliveBusy.value = true
+  try {
+    if (next) {
+      const ok = await ensureKeepalivePrerequisites()
+      if (!ok) return
+      await applyKeepaliveSetting(true)
+      ElMessage.success(t('profile.notify.keepaliveEnabled'))
+    } else {
+      await applyKeepaliveSetting(false)
+      ElMessage.success(t('profile.notify.keepaliveDisabled'))
+    }
+  } finally {
+    keepaliveBusy.value = false
+    void refreshBackgroundStatus()
+  }
+}
+
+/** 点击整行：已开启但缺权限/白名单 → 重新引导授权；否则等同切换开关 */
+async function onKeepaliveRowClick(): Promise<void> {
+  if (keepaliveBusy.value) return
+  if (keepaliveOn.value) {
+    const st = bgStatus.value
+    if (!st) { await refreshBackgroundStatus(); return }
+    if (!st.notificationsGranted || !st.batteryOptimizationIgnored) {
+      keepaliveBusy.value = true
+      try {
+        const ok = await ensureKeepalivePrerequisites()
+        if (ok) ElMessage.success(t('profile.notify.keepaliveEnabled'))
+      } finally {
+        keepaliveBusy.value = false
+        void refreshBackgroundStatus()
+      }
+      return
+    }
+  }
+  await onKeepaliveToggle(!keepaliveOn.value)
+}
+
+/** 从系统设置页/授权弹窗返回时刷新真实状态 */
+async function onVisibilityChange(): Promise<void> {
+  if (document.visibilityState !== 'visible') return
+  await refreshBackgroundStatus()
+  void refreshNotif()
+  if (whitelistReturnPending) {
+    whitelistReturnPending = false
+    if (keepaliveOn.value && bgStatus.value && !bgStatus.value.batteryOptimizationIgnored) {
+      ElMessage.warning(t('profile.notify.keepaliveWhitelistMissing'))
+    }
+  }
+}
+
+async function onAutostartCell(): Promise<void> {
+  try {
+    await invoke('lan_open_autostart_settings')
+  } catch (e: any) {
+    ElMessage.warning(String(e?.message || e))
+  }
+}
+
+onMounted(() => {
+  void refreshNotif()
+  void refreshBackgroundStatus()
+  document.addEventListener('visibilitychange', onVisibilityChangeHandler)
+})
+onActivated(() => {
+  void refreshNotif()
+  void refreshBackgroundStatus()
+})
+onUnmounted(() => {
+  document.removeEventListener('visibilitychange', onVisibilityChangeHandler)
+})
+
+/** 具名监听器，卸载时才能正确移除 */
+function onVisibilityChangeHandler(): void {
+  void onVisibilityChange()
+}
 
 const groups = computed<ProfileGroup[]>(() => {
   const appGroup: ProfileGroup = {
@@ -276,6 +462,25 @@ const groups = computed<ProfileGroup[]>(() => {
         icon: markRaw(Bell),
         value: notifLabel.value,
         onClick: () => void onNotifyCell(),
+      },
+      {
+        key: 'keepalive',
+        label: t('profile.notify.keepalive'),
+        icon: markRaw(Monitor),
+        value: keepaliveValue.value,
+        valueWarn: keepaliveValueWarn.value,
+        switch: {
+          checked: keepaliveOn.value,
+          loading: keepaliveBusy.value,
+          onChange: (next: boolean) => { void onKeepaliveToggle(next) },
+        },
+        onClick: () => { void onKeepaliveRowClick() },
+      },
+      {
+        key: 'autostart',
+        label: t('profile.notify.autostart'),
+        icon: markRaw(Setting),
+        onClick: () => void onAutostartCell(),
       },
     ],
   }

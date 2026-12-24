@@ -88,6 +88,14 @@ if (_tauriWin) {
     if (window.location.hash !== '#/feedback') {
       window.location.hash = '/feedback'
     }
+  } else if (_winLabel === 'tray-popup') {
+    // 托盘悬停未读弹窗：钉到 #/tray-popup 并保持根背景全透明（供圆角卡片使用）
+    document.documentElement.classList.add('tray-popup-win')
+    if (window.location.hash !== '#/tray-popup') {
+      window.location.hash = '/tray-popup'
+    }
+    document.documentElement.style.background = 'transparent'
+    document.body.style.background = 'transparent'
   } else if (_path && _path !== '/' && !window.location.hash) {
     // 其他纯路径打开的窗口（兜底）：把 path 写入 hash（# 与 path 共存时，hash 优先）
     window.location.hash = _path

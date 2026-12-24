@@ -40,13 +40,13 @@
     </div>
     <router-view />
     <!-- 全局文件编辑器窗口（文件系统右键"打开"/双击文件触发） -->
-    <FileEditorOverlay />
+    <FileEditorOverlay v-if="!isTrayPopupWindow" />
     <!-- 登录状态失效提示（仅曾登录且现已失效时弹出; 首次打开不弹） -->
-    <LoginExpiredDialog />
+    <LoginExpiredDialog v-if="!isTrayPopupWindow" />
     <!-- 局域网互传：接收端即时提示（微信式，全局渲染） -->
-    <LanIncomingPrompt />
+    <LanIncomingPrompt v-if="!isTrayPopupWindow" />
     <!-- 系统分享与右键发送：先选设备，成功后再进入对应会话 -->
-    <LanSharePicker />
+    <LanSharePicker v-if="!isTrayPopupWindow" />
   </div>
 </template>
 
@@ -78,6 +78,10 @@ const isMainWindow = (() => {
   if (!isTauriEnv()) return true
   try { return getCurrentWindow().label === 'main' } catch { return false }
 })()
+const isTrayPopupWindow = (() => {
+  if (!isTauriEnv()) return false
+  try { return getCurrentWindow().label === 'tray-popup' } catch { return false }
+})()
 let unlistenReveal: UnlistenFn | null = null
 let unlistenPending: UnlistenFn | null = null
 let unlistenDeepLink: UnlistenFn | null = null
@@ -97,6 +101,19 @@ async function setupMobileNotifications() {
   markNotificationAsked()
   await requestNotificationPermissionOnly()
   await refreshNotificationPermission()
+}
+
+/**
+ * 后台离线接收权限（电池优化白名单 + 常驻原生接收服务）：
+ * 与通知授权框错开依次弹，避免 MIUI 把后一个系统弹窗顶掉；自动弹框每安装只触发一次，
+ * 之后可随时在「我的 → 通知 → 后台离线接收 / 自启动权限」里重新进入。
+ */
+async function setupMobileBackgroundKeepalive() {
+  if (!lan.isMobile) return
+  const KEY = 'jc_bg_perm_asked_v1'
+  if (localStorage.getItem(KEY) === '1') return
+  localStorage.setItem(KEY, '1')
+  await invoke('lan_request_background').catch(() => {})
 }
 
 async function drainPendingDeepLinks() {
@@ -204,6 +221,8 @@ function releaseWakeLock() {
 }
 
 onMounted(async () => {
+  // 托盘悬停弹窗是轻量透明窗口，不跑主界面互传初始化与全局订阅
+  if (isTrayPopupWindow) return
   const lanBootStartedAt = performance.now()
   // 互传内核越早开始初始化，冷启动首点互传的等待越短。
   // 不再等 3 个 Tauri listen 注册完才启动，那段 IPC 往返在冷启动时也要耗时。
@@ -247,7 +266,11 @@ onMounted(async () => {
   // 移动端：等开屏动画播完再弹系统通知授权框（权限框直接压动画上会很难看），
   // 不再先弹自家说明弹窗，第一次就是 Android 原生的「允许通知」框。
   if (lan.isMobile) {
-    window.setTimeout(() => void setupMobileNotifications(), 1800)
+    window.setTimeout(() => {
+      void setupMobileNotifications().finally(() => {
+        window.setTimeout(() => void setupMobileBackgroundKeepalive(), 1200)
+      })
+    }, 1800)
     void acquireWakeLock()
     document.addEventListener('visibilitychange', onVisibility)
   }
@@ -272,7 +295,7 @@ onBeforeUnmount(() => {
   splashPhaseTimers.forEach((t) => window.clearTimeout(t))
   if (deepLinkTimer !== null) window.clearInterval(deepLinkTimer)
   unlistenReveal?.(); unlistenPending?.(); unlistenDeepLink?.()
-  lan.dispose()
+  if (!isTrayPopupWindow) lan.dispose()
   releaseWakeLock()
 
   document.removeEventListener('visibilitychange', onVisibility)

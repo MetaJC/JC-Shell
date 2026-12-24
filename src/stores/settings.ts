@@ -21,6 +21,8 @@
  */
 import { defineStore } from 'pinia'
 import { ref, watch } from 'vue'
+import { invoke, isTauriEnv } from '@/api'
+import { isMobileWebview } from '@/utils/platform'
 import { notifyPrefsChanged, onPrefsChanged } from '@/utils/crossWindow'
 import { emitConfigChanged } from '@/utils/syncSignals'
 
@@ -46,6 +48,8 @@ export interface AppSettings {
   lanOutboxRetentionDays: number
   /** 移动端：切到后台后是否保持互传连接（前台保活服务 + 常驻通知）。关闭后仅在有传输进行中时短暂保活 */
   keepaliveInBackground: boolean
+  /** 桌面「在软件运行时开启通知」：开启时主程序后台运行也通知；关闭时仅主程序未运行时通知。软件在前台始终不额外通知 */
+  notifyWhenAppRunning: boolean
   // ===== 交互 =====
   /** 多屏协同（批量模式）的开启方式；仅在分屏模式下生效 */
   multiSyncTrigger: 'doubleCtrl' | 'longCtrl' | 'alwaysOn' | 'alwaysOff'
@@ -130,6 +134,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   lanOutboxRetentionDays: 7,
   // 默认开启：保持旧行为，切后台仍维持互传连接；用户可关闭以去掉常驻保活通知
   keepaliveInBackground: true,
+  notifyWhenAppRunning: false,
   multiSyncTrigger: 'doubleCtrl',
   fsToolbarToggle: 'singleAlt',
   updateChannel: 'stable',
@@ -277,6 +282,18 @@ export const useSettingsStore = defineStore('settings', () => {
       emitConfigChanged('prefs')
     }, 150)
   }, { deep: true })
+
+  // 桌面通知开关同步到共享目录纯文本文件：独立通知器进程（--notifier）无法读 localStorage，
+  // 靠共享文件实时读取；跨窗口 applyRemote 更新字段同样会触发这里写回共享文件。
+  // Windows 默认始终允许通知，仅同步「在软件运行时开启通知」。
+  watch(
+    () => settings.value.notifyWhenAppRunning,
+    (inRunning) => {
+      if (!isTauriEnv() || isMobileWebview()) return
+      void invoke('lan_set_notify_prefs', { inRunning }).catch(() => { /* ignore */ })
+    },
+    { immediate: true },
+  )
 
   // 其他窗口改了设置：合并到当前对象（仅赋值，不重发）
   // 注意：不能整体替换 ref —— 组件层可能缓存了对象引用（如设置弹窗的

@@ -28,7 +28,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
 import { invoke } from '@/api'
 import { isAndroidWebview, isMobileWebview } from '@/utils/platform'
-import { startTaskbarAlert, startTrayFlash, stopTaskbarAlertOnFocus } from '@/utils/taskbarAttention'
+import { syncUnreadAttention } from '@/utils/taskbarAttention'
 import { sendDesktopNotification } from '@/utils/desktopNotify'
 import { useDockStore } from '@/stores/dock'
 import { useUnreadStore } from '@/stores/unread'
@@ -147,15 +147,13 @@ const MESSAGES_KEY = 'jc_lan_messages_v1'
 const DELETED_MESSAGE_IDS_KEY = 'jc_lan_deleted_message_ids_v1'
 const CLEARED_SESSION_BEFORE_KEY = 'jc_lan_cleared_session_before_v1'
 const DEVICE_ALIASES_KEY = 'jc_lan_device_aliases_v1'
-const PINNED_DEVICES_KEY = 'jc_lan_pinned_devices_v1'
 const LAST_DEVICE_KEY = 'jc_lan_last_device_v1'
 
-function loadPinnedDevices(): Record<string, boolean> {
+function loadLastDeviceKey(): string {
   try {
-    const raw = localStorage.getItem(PINNED_DEVICES_KEY)
-    return raw ? JSON.parse(raw) : {}
+    return localStorage.getItem(LAST_DEVICE_KEY) || ''
   } catch {
-    return {}
+    return ''
   }
 }
 
@@ -258,9 +256,9 @@ function loadMessages(): Record<string, LanMessage[]> {
   }
 }
 
-function saveMessages(map: Record<string, LanMessage[]>) {
+function saveMessagesJson(json: string) {
   try {
-    localStorage.setItem(MESSAGES_KEY, JSON.stringify(map))
+    localStorage.setItem(MESSAGES_KEY, json)
   } catch { /* ignore */ }
 }
 
@@ -298,8 +296,8 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
   const devices = ref<LanDevice[]>([])
   const selectableDevices = computed(() => {
     const self = selfInfo.value
-    return sortDevicesByPriority(dedupeDevices(devices.value.filter((device) =>
-      !isSelfDevice(device, self?.id || '', self?.name, self?.ip))))
+    return dedupeDevices(devices.value.filter((device) =>
+      !isSelfDevice(device, self?.id || '', self?.name, self?.ip)))
   })
   const transfers = ref<LanTransfer[]>([])
   const settingsStore = useSettingsStore()
@@ -317,15 +315,21 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
     for (const m of list) messageSessionIndex.set(m.id, key)
   }
   const deviceAliases = ref<Record<string, string>>(loadDeviceAliases())
-  /** 置顶设备（按安装标识持久化，仅本机生效） */
-  const pinnedDevices = ref<Record<string, boolean>>(loadPinnedDevices())
+  /** 上次退出时选中的设备（稳定键）：只在文件互传页参与排序，不写进共享 DB */
+  const lastDeviceKey = ref<string>(loadLastDeviceKey())
+  /** 排序锚点：进入页面时冻结一次，点选设备不会让列表在用户眼皮底下重排 */
+  const orderAnchorKey = ref<string>(lastDeviceKey.value)
 
-  /** 默认设备统一排序：置顶优先 → 在线优先；点击会话不能触发列表重排 */
-  function sortDevicesByPriority(list: LanDevice[]): LanDevice[] {
-    return [...list].sort((a, b) =>
-      Number(isDevicePinned(b)) - Number(isDevicePinned(a))
-      || Number(isDeviceOnline(b)) - Number(isDeviceOnline(a)))
-  }
+  /**
+   * 文件互传页专用排序：在线优先，组内「上次选中」排最前。
+   * 上次选中在线 → 全列表第一；离线 → 离线组第一。其余设备保持原有相对顺序。
+   */
+  const orderedDevices = computed(() => {
+    const last = orderAnchorKey.value
+    return [...selectableDevices.value].sort((a, b) =>
+      Number(isDeviceOnline(b)) - Number(isDeviceOnline(a))
+      || Number(deviceStableKey(b) === last) - Number(deviceStableKey(a) === last))
+  })
 
   /** 速率采样：id → 起始时间/上次已收/上次时间/EMA 瞬时速率/平均速率 */
   type SpeedSample = { startAt: number; lastReceived: number; lastAt: number; inst: number; avg: number }
@@ -344,8 +348,12 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
   let persistTimer: ReturnType<typeof setTimeout> | null = null
   /** 首次从 DB 同步只入库不提醒，避免启动时把历史未读全部弹成系统通知 */
   let persistenceSyncPrimed = false
+  /** 上次真正写盘的时间（写盘节流用，见 persist()） */
+  let lastPersistAt = 0
   const countedUnreadMessageIds = new Set<string>()
   const pendingForegroundReadIds = new Set<string>()
+  /** 已按孤儿会话补标已读的消息 id，避免每 2s 轮询重复发 SQL */
+  const orphanMarkedReadIds = new Set<string>()
   /** 已自动落到公共下载目录的入站文件，避免重复保存 */
   const autoDownloadSavedIds = new Set<string>()
   const messageSessionAliases = new Map<string, Set<string>>()
@@ -380,7 +388,7 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
   }
 
   const activeDevice = computed(() =>
-    findDeviceByKey(activeDeviceId.value) || selectableDevices.value[0] || null)
+    findDeviceByKey(activeDeviceId.value) || orderedDevices.value[0] || null)
   const activeMessages = computed(() => {
     const dev = activeDevice.value
     if (!dev) return []
@@ -400,6 +408,15 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
     if (matched) return deviceSessionKey(matched)
     if (peerId) return peerId
     return `name:${peerName}`
+  }
+
+  /** 实时事件未读统一落到设备规范 key（安装 ID 优先），避免同一设备拆出旧 ID / 名称多个桶。 */
+  function canonicalSessionKey(rawKey: string | undefined, peerName: string, peerId?: string): string {
+    if (rawKey) {
+      const dev = findDeviceByKey(rawKey)
+      if (dev) return deviceSessionKey(dev)
+    }
+    return resolveSessionKey(peerName, peerId || undefined) || rawKey || (peerName ? `name:${peerName}` : '')
   }
 
   function normalizePersistedRow(row: PersistedRow): PersistedRow {
@@ -454,6 +471,9 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
   /** 桌面端进入互传页或窗口重新聚焦时，清空全部设备及历史兼容会话的角标。 */
   function markAllSessionsRead() {
     const unread = useUnreadStore()
+    // 没有任何未读就直接返回：这个函数被 2s 补拉轮询调用，过去每轮都会对每个会话键
+    // 发一条 lan_mark_read 写库（本机约 5~10 条 SQL/2s），属于纯无效负载。
+    if (!Object.values(unread.lanByDevice).some(v => (v || 0) > 0)) return
     const keys = new Set<string>(Object.keys(unread.lanByDevice))
     for (const device of selectableDevices.value) {
       for (const key of deviceKeys(device)) keys.add(key)
@@ -490,26 +510,37 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
       if (pendingForegroundReadIds.has(row.id) || countedIds.has(row.id)) continue
       if (isSelfPersistedMessage(row) || isMessageHidden(raw) || isMessageHidden(row)) continue
       countedIds.add(row.id)
-      restoredUnread[row.sessionKey] = (restoredUnread[row.sessionKey] || 0) + 1
+
+      // 未读只归到设备列表里真实存在的设备桶（规范 key = installationId || id）下；
+      // 匹配不到任何可选设备的孤儿 session_key（旧安装 ID、测试 key、已遗忘设备等），
+      // 在聊天列表与设备下拉里都没有对应未读入口，留在库里会变成永远清不掉的红点。
+      const target = findDeviceByKey(row.sessionKey)
+        || findDeviceByKey(resolveSessionKey(row.peerName, row.peerId || undefined))
+      if (!target) {
+        pendingForegroundReadIds.add(row.id)
+        if (!orphanMarkedReadIds.has(row.id) && raw.sessionKey) {
+          orphanMarkedReadIds.add(row.id)
+          void invoke('lan_mark_read', { sessionKey: raw.sessionKey }).catch(() => { /* ignore */ })
+        }
+        continue
+      }
+      const canonicalKey = deviceSessionKey(target)
+      if (raw.sessionKey && raw.sessionKey !== canonicalKey) {
+        const aliases = messageSessionAliases.get(canonicalKey) || new Set<string>()
+        aliases.add(raw.sessionKey)
+        messageSessionAliases.set(canonicalKey, aliases)
+      }
+      restoredUnread[canonicalKey] = (restoredUnread[canonicalKey] || 0) + 1
     }
     useUnreadStore().replaceLan(restoredUnread)
   }
 
   /** 桌面端互传页处于用户可见前台时，所有设备会话都视为已读。 */
-  function isDesktopTransferForeground(): boolean {
-    return !isMobileWebview() && dock.activePage === 'lanTransfer'
-      && document.visibilityState === 'visible' && document.hasFocus()
-  }
-
-  /** 实时事件与数据库补拉共用：同一条消息只累计一次未读。 */
+  /** 实时事件与数据库补拉共用：同一条消息只累计一次未读。只把「当前正在查看的会话」立即标已读，
+   *  桌面端选中离线设备 2 时收到 MIX2 等其他设备的消息，必须保留设备未读角标并联动闪烁。 */
   function accountIncomingUnread(id: string, sessionKey: string) {
     if (!id || !sessionKey || countedUnreadMessageIds.has(id)) return
     countedUnreadMessageIds.add(id)
-    if (isDesktopTransferForeground()) {
-      pendingForegroundReadIds.add(id)
-      markAllSessionsRead()
-      return
-    }
     if (isSessionForeground(sessionKey)) {
       pendingForegroundReadIds.add(id)
       markSessionRead(sessionKey)
@@ -539,20 +570,16 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
     try { localStorage.setItem(DEVICE_ALIASES_KEY, JSON.stringify(deviceAliases.value)) } catch { /* ignore */ }
   }
 
-  /** 置顶/最近选择的稳定键：跨重装不变的安装标识优先 */
-  function devicePinKey(d: Pick<LanDevice, 'id' | 'installationId'>): string {
+  /** 设备稳定键：跨重装不变的安装标识优先，用于记住「上次选中」 */
+  function deviceStableKey(d: Pick<LanDevice, 'id' | 'installationId'>): string {
     return d.installationId || d.id
   }
 
-  function isDevicePinned(d: Pick<LanDevice, 'id' | 'installationId'>): boolean {
-    return !!pinnedDevices.value[devicePinKey(d)]
-  }
-
-  function toggleDevicePinned(d: Pick<LanDevice, 'id' | 'installationId'>) {
-    const key = devicePinKey(d)
-    if (pinnedDevices.value[key]) delete pinnedDevices.value[key]
-    else pinnedDevices.value[key] = true
-    try { localStorage.setItem(PINNED_DEVICES_KEY, JSON.stringify(pinnedDevices.value)) } catch { /* ignore */ }
+  /** 记录本次选择：下次进入文件互传页据此排序并恢复默认设备（当次不重排列表） */
+  function rememberDevice(d: Pick<LanDevice, 'id' | 'installationId'>) {
+    const key = deviceStableKey(d)
+    lastDeviceKey.value = key
+    try { localStorage.setItem(LAST_DEVICE_KEY, key) } catch { /* ignore */ }
   }
 
   /** 删除设备：从列表、共享 DB（设备记录 + 该会话消息）与本机偏好中彻底移除 */
@@ -568,13 +595,11 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
       for (const m of sessions.value[key] || []) messageSessionIndex.delete(m.id)
       delete sessions.value[key]
     }
-    delete pinnedDevices.value[devicePinKey(device)]
-    try {
-      localStorage.setItem(PINNED_DEVICES_KEY, JSON.stringify(pinnedDevices.value))
-      if (localStorage.getItem(LAST_DEVICE_KEY) === devicePinKey(device)) {
-        localStorage.removeItem(LAST_DEVICE_KEY)
-      }
-    } catch { /* ignore */ }
+    if (lastDeviceKey.value === deviceStableKey(device)) {
+      lastDeviceKey.value = ''
+      orderAnchorKey.value = ''
+      try { localStorage.removeItem(LAST_DEVICE_KEY) } catch { /* ignore */ }
+    }
     useUnreadStore().clearLan(keys)
     if (activeDeviceId.value === device.id) {
       activeDeviceId.value = ''
@@ -583,22 +608,32 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
     persist()
   }
 
-  /** 设备列表变化时保留用户选择；目标不存在时按同一优先级回退。 */
+  /** 设备列表变化时保留用户选择；目标不存在时回退到排序后的第一台。 */
   function ensureActiveDevice() {
     if (!selectableDevices.value.length) {
       activeDeviceId.value = ''
       return
     }
     if (findDeviceByKey(activeDeviceId.value)) return
-    activeDeviceId.value = sortDevicesByPriority(selectableDevices.value)[0]?.id || ''
+    activeDeviceId.value = orderedDevices.value[0]?.id || ''
   }
 
-  /** 每次进入程序时优先恢复上次选中；仅选默认设备，不参与列表排序 */
+  /**
+   * 进入文件互传页：把排序锚点刷新成最新的「上次选中」。
+   * 只刷新锚点和无效选中项，不改用户当前选中的设备。
+   */
+  function enterTransferPage() {
+    orderAnchorKey.value = lastDeviceKey.value
+    ensureActiveDevice()
+  }
+
+  /**
+   * 进入程序时选默认设备 = 排序后的第一台：
+   * 上次选中在线 → 它本人；否则第一台在线设备；全部离线 → 上次选中 / 第一台。
+   */
   function chooseDefaultDevice() {
-    let last = ''
-    try { last = localStorage.getItem(LAST_DEVICE_KEY) || '' } catch { /* ignore */ }
-    const remembered = selectableDevices.value.find((d) => devicePinKey(d) === last)
-    activeDeviceId.value = remembered?.id || sortDevicesByPriority(selectableDevices.value)[0]?.id || ''
+    orderAnchorKey.value = lastDeviceKey.value
+    activeDeviceId.value = orderedDevices.value[0]?.id || ''
   }
 
   /**
@@ -638,8 +673,8 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
     }
     const selectedId = matched.id
     activeDeviceId.value = selectedId
-    // 记住本次选择：下次启动按「置顶 > 在线 > 上次选中」恢复默认设备
-    try { localStorage.setItem(LAST_DEVICE_KEY, devicePinKey(matched)) } catch { /* ignore */ }
+    // 记住本次选择：下次进入按「在线优先 + 上次选中」排序并恢复默认设备
+    rememberDevice(matched)
     if (isSessionForeground(selectedId)) markSessionRead(selectedId)
   }
 
@@ -651,34 +686,83 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
     ensureActiveDevice()
   }
 
-  function persist() {
-    saveMessages(sessions.value)
+  /**
+   * 全量写盘：把整个会话表 JSON.stringify 后写入 localStorage。
+   *
+   * 成本极高（会话表可达数百 KB），曾经被 patchMessage 逐条调用：
+   * DB 补拉一次轮询里有 294 条文件消息 → 一轮就是 294 次全量序列化 + 294 次
+   * localStorage.setItem，主线程被同步 IPC 拖住数百毫秒，每 2s 复现一次，
+   * 表现为「终端敲键盘一阵一阵卡」。因此这里做两级合并：
+   *  1) 最短写盘间隔 PERSIST_MIN_INTERVAL_MS，期间的请求合并到一次；
+   *  2) 内容没变就不写（localStorage.setItem 只是本地缓存，不是权威数据源）。
+   */
+  const PERSIST_MIN_INTERVAL_MS = 800
+  let lastPersistedJson = ''
+
+  function flushPersist() {
+    lastPersistAt = Date.now()
+    const json = JSON.stringify(sessions.value)
+    if (json === lastPersistedJson) return
+    lastPersistedJson = json
+    saveMessagesJson(json)
   }
 
-  /** 进度事件高频：合并 200ms 内的写入，避免每片都全量序列化会话到 localStorage。 */
-  function persistSoon() {
+  function persist() {
+    const wait = PERSIST_MIN_INTERVAL_MS - (Date.now() - lastPersistAt)
+    if (wait > 0) { persistSoon(wait); return }
+    flushPersist()
+  }
+
+  /** 进度事件高频：合并短时间内（默认 200ms）的写入，避免每片都全量序列化会话到 localStorage。 */
+  function persistSoon(delay = 200) {
     if (persistTimer) clearTimeout(persistTimer)
     persistTimer = setTimeout(() => {
       persistTimer = null
-      persist()
-    }, 200)
+      flushPersist()
+    }, delay)
   }
 
-  /**
-   * 后台来信提醒：窗口不在前台时同时做「Dock 跳动 + 托盘闪烁 + 系统横幅」。
-   * 系统横幅走原生通知插件（macOS 上是通知中心，需用户在系统设置里允许 JC Shell）；
-   * 只有在通知授权通过后才会真正弹出，未授权时退回原来的闪烁提醒。
-   */
-  function alertIncoming(notice?: { title: string; body: string }) {
+  /** 后台来信系统横幅：仅主窗口且不在前台时通过原生通知弹出（授权由 desktopNotify 内部兜底）。 */
+  function notifyIncoming(title: string, body: string): void {
     try {
       if (isMobileWebview()) return
       const win = getCurrentWebviewWindow()
       if (win.label !== 'main') return
-      if (document.hidden || !document.hasFocus()) {
-        startTaskbarAlert()
-        startTrayFlash()
-        if (notice) void sendDesktopNotification(notice.title, notice.body)
+      if (document.hidden || !document.hasFocus()) void sendDesktopNotification(title, body)
+    } catch { /* ignore */ }
+  }
+
+  /** 任务栏与托盘闪烁仅由「未读数 > 0 且软件在后台」驱动（前台只保留未读角标）。 */
+  function syncUnreadFlash(): void {
+    try {
+      if (isMobileWebview()) return
+      void syncUnreadAttention(useUnreadStore().lanTotal > 0)
+    } catch { /* ignore */ }
+  }
+
+  /** 同步给托盘悬停卡片的会话列表：仅包含有未读消息的设备会话。 */
+  function trayUnreadItemsPayload() {
+    const unreadStore = useUnreadStore()
+    const out: { key: string; name: string; platform: string; count: number }[] = []
+    for (const d of orderedDevices.value) {
+      if (!d || (!d.id && !d.installationId)) continue
+      const count = unreadStore.lanOf(deviceKeys(d))
+      if (count > 0) {
+        out.push({
+          key: deviceSessionKey(d),
+          name: getDeviceAlias(d) || d.name || '设备',
+          platform: d.platform || '',
+          count,
+        })
       }
+    }
+    return out
+  }
+
+  function pushTrayUnreadItems(): void {
+    if (isMobileWebview()) return
+    try {
+      void invoke('lan_set_tray_unread_items', { items: trayUnreadItemsPayload() }).catch(() => { /* ignore */ })
     } catch { /* ignore */ }
   }
 
@@ -732,11 +816,8 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
       }
       persistenceSyncPrimed = true
       restoreUnreadFromRows(rows)
-      if (!isMobileWebview() && dock.activePage === 'lanTransfer' && document.visibilityState === 'visible') {
-        markAllSessionsRead()
-      } else {
-        markActiveSessionRead()
-      }
+      // 仅清当前正在查看会话的未读，其他设备（含离线设备被选中时的其它来信）保留角标与闪烁
+      markActiveSessionRead()
     } catch (e) {
       console.warn('[lan] 恢复历史失败:', e)
     }
@@ -775,6 +856,16 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
             // 轮询回写的 DB 进度可能滞后：已收字节只增不减，传输中状态不被旧行覆盖，避免进度条倒退。
             const liveReceived = cur && cur.received > file.received ? cur.received : file.received
             const liveStatus = cur && cur.status === 'receiving' ? cur.status : (file.status || cur?.status)
+            // 关键：值没变就整条跳过。历史消息里文件行占绝大多数（本机 294/505），
+            // 每 2s 轮询对每条都做一次 transfers.find + patchMessage 是纯浪费，
+            // patchMessage 过去还会逐条全量序列化整个会话表写 localStorage。
+            if (cur
+              && cur.received === liveReceived
+              && cur.status === liveStatus
+              && cur.name === file.name
+              && cur.size === file.size) {
+              continue
+            }
             const merged: LanTransfer = {
               ...file,
               received: liveReceived,
@@ -783,7 +874,8 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
               avgSpeed: cur?.avgSpeed,
             }
             patchTransfer(r.id, merged)
-            patchMessage(r.id, { file: merged })
+            // 合并写盘：一轮轮询里可能有几十条都变了，不能逐条全量序列化（见 persist 注释）
+            patchMessage(r.id, { file: merged }, true)
           }
           continue
         }
@@ -807,16 +899,15 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
           // 常驻服务收到消息时会写共享 DB，GUI 这里只能通过轮询发现新消息，
           // 所以窗口不在前台时要补一条系统通知（否则只有 Dock 跳动，没有横幅）。
           if (persistenceSyncPrimed) {
-            alertIncoming({
-              title: `${r.peerName || '对方'} 发来${r.kind === 'file' ? '文件' : '消息'}`,
-              body: r.kind === 'file' ? (file?.name || '文件') : (r.text || ''),
-            })
+            notifyIncoming(
+              `${r.peerName || '对方'} 发来${r.kind === 'file' ? '文件' : '消息'}`,
+              r.kind === 'file' ? (file?.name || '文件') : (r.text || ''),
+            )
           }
         }
       }
       restoreUnreadFromRows(rows)
-      if (isDesktopTransferForeground()) markAllSessionsRead()
-      else markActiveSessionRead()
+      markActiveSessionRead()
     } catch { /* ignore */ }
   }
 
@@ -940,17 +1031,30 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
       await loadPersistedState()
       resolveHydrated?.()
       resolveHydrated = null
-      // 每次进入程序按置顶 / 在线 / 上次选中重新挑默认设备
+      // 每次进入程序按「在线优先 + 上次选中」重新挑默认设备
       chooseDefaultDevice()
       // 移动端：同步后台保活开关；服务启停由原生前后台事件驱动
       syncKeepaliveConfig()
       watch(() => settingsStore.settings.keepaliveInBackground, () => syncKeepaliveConfig())
-      // 桌面主窗口：重新聚焦时停止任务栏/托盘闪烁（仍有未读则保留静态红点）
+      // 桌面主窗口：未读角标只按未读数显示；任务栏大图标与托盘闪烁仅在后台运行时出现，
+      // 前台即便有未读角标也不闪，软件被呼出到前台（含点击托盘）立即停止闪烁。
       if (!isMobileWebview()) {
         try {
           const win = getCurrentWebviewWindow()
           if (win.label === 'main') {
-            window.addEventListener('focus', () => stopTaskbarAlertOnFocus())
+            const unreadStore = useUnreadStore()
+            watch(() => unreadStore.lanTotal, () => { syncUnreadFlash(); pushTrayUnreadItems() }, { immediate: true })
+            watch(
+              () => orderedDevices.value.map(d => `${d.id}|${d.installationId}|${d.name}|${getDeviceAlias(d)}|${unreadStore.lanOf(deviceKeys(d))}`).join(','),
+              () => pushTrayUnreadItems(),
+            )
+            // 窗口回到前台：停止闪烁并结算当前已查看会话；退回后台：若仍有未读再开启闪烁
+            window.addEventListener('focus', () => { markActiveSessionRead(); syncUnreadFlash() })
+            window.addEventListener('blur', () => syncUnreadFlash())
+            document.addEventListener('visibilitychange', () => syncUnreadFlash())
+            void listen('tray-flash-stopped', () => { void syncUnreadAttention(false, true) }).catch(() => { /* ignore */ })
+            void win.onFocusChanged(() => { syncUnreadFlash() }).catch(() => { /* ignore */ })
+            watch(activeDeviceId, () => markActiveSessionRead())
           }
         } catch { /* ignore */ }
       }
@@ -1080,9 +1184,10 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
         patchMessage(t.id, { file: { ...t, speed: 0, avgSpeed: avg } })
         autoSaveToDownloads(t)
         if (t.direction === 'in') {
-          accountIncomingUnread(t.id, t.sessionKey || resolveSessionKey(t.peerName, t.peerId))
+          accountIncomingUnread(t.id, canonicalSessionKey(t.sessionKey, t.peerName, t.peerId))
+          notifyIncoming(`${t.peerName || '对方'} 发来文件`, t.name)
         }
-        alertIncoming({ title: `${t.peerName || '对方'} 发来文件`, body: t.name })
+        syncUnreadFlash()
       }),
       safe<LanTransfer>('lan-paused', (t) => patchTransfer(t.id, { status: t.status })),
       safe<LanTransfer>('lan-resumed', (t) => patchTransfer(t.id, { status: t.status })),
@@ -1107,7 +1212,7 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
         patchMessage(t.id, { file: final })
       }),
       safe<LanTextMessage>('lan-text', (m) => {
-        const sessionKey = m.sessionKey || resolveSessionKey(m.peerName, m.peerId)
+        const sessionKey = canonicalSessionKey(m.sessionKey, m.peerName, m.peerId)
         const timestamp = m.timestamp || Date.now()
         if (isMessageHidden({ id: m.id, sessionKey, timestamp })) return
         if (!persistedMessageIds.has(m.id)) {
@@ -1121,7 +1226,8 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
           })
         }
         accountIncomingUnread(m.id, sessionKey)
-        alertIncoming({ title: `${m.peerName || '对方'} 发来消息`, body: m.text })
+        notifyIncoming(`${m.peerName || '对方'} 发来消息`, m.text)
+        syncUnreadFlash()
       }),
     ])
   }
@@ -1404,11 +1510,11 @@ export const useLanTransferStore = defineStore('lanTransfer', () => {
   function clearPendingShare() { pendingSharePaths.value = [] }
 
   return {
-    running, selfInfo, devices, selectableDevices, transfers, incomingPrompt, loading, errorMsg, firstHintVisible,
+    running, selfInfo, devices, selectableDevices, orderedDevices, transfers, incomingPrompt, loading, errorMsg, firstHintVisible,
     activeDeviceId, sessions, deviceAliases, onlineDeviceCount, activeDevice, activeMessages, isMobile: isMobileWebview(),
-    getDeviceAlias, setDeviceAlias, isDevicePinned, toggleDevicePinned, forgetDevice,
+    getDeviceAlias, setDeviceAlias, forgetDevice,
     pendingSharePaths, ready, hydrated,
-    bootstrap, dispose, refresh, selectDevice, revealSession, markActiveSessionRead, markAllSessionsRead, sendText, sendFile, sendFileBytes, sendPerfLog, openPerfLog, dismissPrompt,
+    bootstrap, dispose, refresh, selectDevice, enterTransferPage, revealSession, markActiveSessionRead, markAllSessionsRead, sendText, sendFile, sendFileBytes, sendPerfLog, openPerfLog, dismissPrompt,
     deleteMessage, clearActiveSession, checkFirstHint, closeFirstHint,
     cancelTransfer, pauseTransfer, resumeTransfer, retryTransfer, consumeSharePaths,
     retainPendingShare, clearPendingShare,

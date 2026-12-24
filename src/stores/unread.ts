@@ -83,10 +83,17 @@ export const useUnreadStore = defineStore('unread', () => {
 
   /** 用数据库恢复结果替换内存计数，避免重启后重复累加 */
   function replaceLan(values: Record<string, number>) {
-    for (const key of Object.keys(lanByDevice)) delete lanByDevice[key]
+    const next: Record<string, number> = {}
     for (const [key, value] of Object.entries(values)) {
-      if (value > 0) lanByDevice[key] = value
+      if (value > 0) next[key] = value
     }
+    // 内容一致就不动：replaceLan 每 2s 被 DB 补拉调用一次，
+    // 无脑 clear+重建会触发 deep watch 里整表写 localStorage，还会连带重渲染角标。
+    const curKeys = Object.keys(lanByDevice)
+    const nextKeys = Object.keys(next)
+    if (curKeys.length === nextKeys.length && nextKeys.every(k => lanByDevice[k] === next[k])) return
+    for (const key of curKeys) delete lanByDevice[key]
+    for (const [key, value] of Object.entries(next)) lanByDevice[key] = value
   }
 
   /** 读取指定设备的未读数（多个 key 求和） */

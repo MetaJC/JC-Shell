@@ -29,6 +29,7 @@ pub mod telemetry;
 pub mod lan_transfer;
 pub mod local_media;
 pub mod lan_outbox;
+pub mod lan_notify_pref;
 pub mod lan_autostart;
 #[cfg(target_os = "macos")]
 pub mod macos_notify;

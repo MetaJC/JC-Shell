@@ -608,11 +608,11 @@ mod tests {
     #[test]
     fn hash_pin_可复现且盐不同结果不同() {
         let salt = "abcdef0123456789abcdef0123456789";
-        assert_eq!(hash_pin("1234", salt), hash_pin("1234", salt));
-        assert_ne!(hash_pin("1234", salt), hash_pin("0000", salt));
+        assert_eq!(hash_pin("1234", salt, PBKDF2_ITER), hash_pin("1234", salt, PBKDF2_ITER));
+        assert_ne!(hash_pin("1234", salt, PBKDF2_ITER), hash_pin("0000", salt, PBKDF2_ITER));
         // 盐不同 => 哈希不同（防彩虹表）
         let other = "0123456789abcdef0123456789abcdef";
-        assert_ne!(hash_pin("1234", salt), hash_pin("1234", other));
+        assert_ne!(hash_pin("1234", salt, PBKDF2_ITER), hash_pin("1234", other, PBKDF2_ITER));
     }
 
     #[test]

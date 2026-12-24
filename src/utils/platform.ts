@@ -180,11 +180,10 @@ export const CAP = {
   connectingOverlay: (): boolean => isMobileWebview(),
   /**
    * 终端是否启用 WebGL 渲染器（xterm addon-webgl）。
-   * Android/iOS WebView 的 WebGL 上下文数量有限且易在隐藏/后台时丢失，
-   * 表现为「关闭标签后剩余终端变黑 / 新建终端也黑」（画布停留在旧尺寸或上下文耗尽）。
-   * 移动端改用 xterm 默认 DOM 渲染器（稳定优先），桌面端继续用 WebGL 拿滚动性能。
+   * 移动端终端组件按当前选中标签限制为最多一个 WebGL 上下文，隐藏或不支持时
+   * 回退到 xterm 默认 DOM 渲染器。
    */
-  gpuTerminalRenderer: (): boolean => !isMobileWebview(),
+  gpuTerminalRenderer: (): boolean => true,
   /**
    * 生物识别解锁（系统指纹 / 人脸）：仅移动端接入。
    * 桌面端不引入 tauri-plugin-biometric，解锁路径仍只有 PIN，故为 false。

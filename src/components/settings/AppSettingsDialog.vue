@@ -51,7 +51,7 @@ import {
   User, Setting, Monitor, Folder, Brush, Operation,
   Lock, Upload, Download, ArrowLeft, ArrowRight,
   Connection as GlobeIcon, Collection as InfoCardIcon,
-  Key, MagicStick, InfoFilled, WarningFilled,
+  Key, MagicStick, InfoFilled, WarningFilled, Bell,
 } from '@element-plus/icons-vue'
 
 const app = useAppStore()
@@ -82,7 +82,7 @@ const t = (k: string, p?: Record<string, string | number>) => i18n.t(k, p)
 
 type MenuKey =
   | 'account'
-  | 'data' | 'general' | 'terminal' | 'host'
+  | 'data' | 'general' | 'notification' | 'terminal' | 'host'
   | 'shortcut'
   | 'appearance' | 'language' | 'preference'
   | 'security' | 'beta' | 'about'
@@ -101,6 +101,7 @@ const MENU_ITEMS: MenuItem[] = [
   // 应用
   { key: 'data',     label: 'settings.menu.data',     icon: markRaw(Folder),   group: 2 },
   { key: 'general',  label: 'settings.menu.general',  icon: markRaw(Setting),  group: 2 },
+  { key: 'notification', label: 'settings.menu.notification', icon: markRaw(Bell), group: 2 },
   { key: 'terminal', label: 'settings.menu.terminal', icon: markRaw(Monitor),  group: 2 },
   { key: 'host',     label: 'settings.menu.host',     icon: markRaw(GlobeIcon),group: 2 },
   { key: 'shortcut', label: 'settings.menu.shortcut', icon: markRaw(Key),      group: 2 },
@@ -173,9 +174,9 @@ watch(() => app.settingsVisible, (visible) => {
 const groupBoundary = (idx: number, list: MenuItem[]) =>
   idx > 0 && list[idx].group !== list[idx - 1].group
 
-/** 移动端菜单：快捷键设置仅桌面有意义（手机无实体键盘），不渲染该入口 */
+/** 移动端菜单：快捷键与桌面系统通知开关组仅桌面有意义，不渲染入口（移动端通知在「我的-通知」分组） */
 const menuItems = computed<MenuItem[]>(() =>
-  isMobile ? MENU_ITEMS.filter((m) => m.key !== 'shortcut') : MENU_ITEMS,
+  isMobile ? MENU_ITEMS.filter((m) => m.key !== 'shortcut' && m.key !== 'notification') : MENU_ITEMS,
 )
 
 // ===== 公共（复制走统一入口，受「剪贴板自动清除」安全设置约束） =====
@@ -1153,6 +1154,19 @@ const userInitial = computed(() => {
             </div>
           </section>
 
+          <!-- ========== 通知 ========== -->
+          <section v-if="active === 'notification'" class="content-inner">
+            <div class="section">
+              <div class="section-title">{{ t('settings.notification.title') }}</div>
+              <el-form label-width="220" label-position="left">
+                <el-form-item>
+                  <template #label><span>{{ t('settings.notification.inRunning') }}</span></template>
+                  <el-switch v-model="settings.notifyWhenAppRunning" class="capsule-switch" />
+                </el-form-item>
+              </el-form>
+            </div>
+          </section>
+
           <!-- ========== 终端 ========== -->
           <section v-if="active === 'terminal'" class="content-inner">
             <!-- 颜色（背景色 + 字体颜色）：放在终端设置最上方，方便快速调整 -->
@@ -1334,7 +1348,7 @@ const userInitial = computed(() => {
             <div class="section">
               <div class="section-title">{{ t('settings.preference.interaction.title') }}</div>
               <el-form label-width="220" label-position="left">
-                <el-form-item>
+                <el-form-item class="stack-label">
                   <template #label><span>{{ t('settings.preference.interaction.multiSync') }}</span></template>
                   <el-radio-group v-model="settings.multiSyncTrigger" class="radio-col">
                     <el-radio value="doubleCtrl">{{ t('settings.preference.interaction.multiSync.doubleCtrl') }}</el-radio>
@@ -1343,7 +1357,7 @@ const userInitial = computed(() => {
                     <el-radio value="alwaysOff">{{ t('settings.preference.interaction.multiSync.alwaysOff') }}</el-radio>
                   </el-radio-group>
                 </el-form-item>
-                <el-form-item>
+                <el-form-item class="stack-label">
                   <template #label><span>{{ t('settings.preference.interaction.fsToolbar') }}</span></template>
                   <el-radio-group v-model="settings.fsToolbarToggle" class="radio-col">
                     <el-radio value="singleAlt">{{ t('settings.preference.interaction.fsToolbar.singleAlt') }}</el-radio>
@@ -1365,7 +1379,7 @@ const userInitial = computed(() => {
             <div class="section">
               <div class="section-title">{{ t('settings.preference.forward.title') }}</div>
               <el-form label-width="220" label-position="left">
-                <el-form-item>
+                <el-form-item class="stack-label">
                   <template #label><span>{{ t('settings.preference.forward.style') }}</span></template>
                   <el-radio-group v-model="settings.forwardConfigStyle" class="radio-col">
                     <el-radio value="page">{{ t('settings.preference.forward.style.page') }}</el-radio>
@@ -1564,7 +1578,7 @@ const userInitial = computed(() => {
                 </el-form-item>
                 <!-- 验证方式：指纹 / 人脸**两个独立开关**，至少保留一种。
                      都开启时交由系统选择（多数机型会用人脸），识别不出来时可切换 -->
-                <el-form-item v-if="canUseBiometric && secStatus.biometric_enabled">
+                <el-form-item v-if="canUseBiometric && secStatus.biometric_enabled" class="stack-label">
                   <template #label><span>{{ t('settings.security.password.biometric.methods') }}</span></template>
                   <div class="bio-methods">
                     <span class="bio-method">

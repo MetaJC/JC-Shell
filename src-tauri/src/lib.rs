@@ -27,6 +27,31 @@ pub mod repositories;
 pub mod menu;
 pub mod locale_state;
 pub mod tray_unread;
+#[cfg(desktop)]
+pub mod tray_popup;
+
+/// 移动端没有系统托盘：提供同名占位模块，保证 `generate_handler!` 命令表两端共用。
+#[cfg(not(desktop))]
+pub mod tray_popup {
+    #[tauri::command]
+    pub fn lan_set_tray_unread_items() {}
+    #[tauri::command]
+    pub fn tray_popup_get_items() -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+    #[tauri::command]
+    pub fn tray_popup_hover() {}
+    #[tauri::command]
+    pub fn tray_popup_leave() {}
+    #[tauri::command]
+    pub fn tray_popup_close() {}
+    #[tauri::command]
+    pub fn tray_popup_open_session() {}
+    #[tauri::command]
+    pub fn tray_popup_state() -> serde_json::Value {
+        serde_json::Value::Null
+    }
+}
 
 use std::sync::Arc;
 
@@ -563,6 +588,9 @@ fn show_main_window(app: &tauri::AppHandle) {
     if let Err(e) = window.show() { tracing::warn!("[window] 显示主窗口失败: {e}"); }
     if let Err(e) = window.unminimize() { tracing::warn!("[window] 还原主窗口失败: {e}"); }
     if let Err(e) = window.set_focus() { tracing::warn!("[window] 聚焦主窗口失败: {e}"); }
+    // 软件被呼出到前台：立即停止任务栏与托盘闪烁，并收起托盘悬停卡片
+    crate::tray_unread::stop_flash(app);
+    crate::tray_popup::hide_now(app);
 }
 
 /// Tauri 运行时初始化（带外部扩展，由依赖本 crate 的外部工程使用）
@@ -584,6 +612,13 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
     // 后台互传模式：登录自启项以 `--lan-host` 拉起，全局标记供 setup/单实例回调读取。
     let argv: Vec<String> = std::env::args().collect();
     LAN_HOST_MODE.store(detect_lan_host_mode(&argv), std::sync::atomic::Ordering::SeqCst);
+
+    #[cfg(target_os = "linux")]
+    if is_lan_host_mode() {
+        if let Err(error) = services::lan_autostart::exec_linux_lan_host(context.package_info()) {
+            eprintln!("[lan-host] {error}，回退到原后台窗口模式");
+        }
+    }
 
     let _ = tracing_subscriber::fmt()
         .with_env_filter(
@@ -725,6 +760,10 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
                     });
                 }
             }
+            #[cfg(windows)]
+            if let Err(e) = crate::services::lan_autostart::ensure_windows_lan_notifier() {
+                tracing::warn!("[bootstrap] Windows 通知器自愈失败: {e}");
+            }
             // Android：dirs::config_dir() 返回 None，paths::app_data_dir() 会回退到
             // CWD（"/"，只读），SQLite/配置写入全部报 "Read-only file system"。
             // 在 setup 最早期把 Tauri 解析出的应用私有数据目录
@@ -836,6 +875,8 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
             // 拖拽依赖 DeviceState 全局光标轮询，本就是桌面专属功能。
             #[cfg(desktop)]
             commands::precreate_tab_ghost(&app.handle());
+            #[cfg(desktop)]
+            tray_popup::precreate(&app.handle());
 
             // 关闭 WebView2 DevTools：Tauri 2 在 debug 构建中默认启用 DevTools 且运行时 API 无法关闭
             // （WebviewWindow 只有 open/close/is_open，没有禁用；config/builder 的 devtools:false 在 debug 下被忽略）。
@@ -916,6 +957,8 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
                         _ => {}
                     })
                     .on_tray_icon_event(move |_tray, event| {
+                        // 鼠标悬停弹出未读会话快捷入口（无未读则不弹）
+                        tray_popup::on_tray_event(&tray_app_handle, &event);
                         // 左键单击：直接打开主窗口（show_menu_on_left_click=false 后左键不再弹菜单）
                         // 右键保持原行为，由系统弹出菜单 —— 与用户预期一致
                         // 只响应 Up，避免部分平台按下/抬起各触发一次导致重复执行
@@ -1016,6 +1059,8 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
             commands::upload_file, commands::download_file, commands::transfer_remote_file, commands::cancel_transfer,
             commands::upload_file_bytes,
             commands::read_remote_file, commands::write_remote_file,
+            commands::read_local_file_bytes, commands::write_local_file,
+            commands::create_local_path,
             commands::delete_local_path, commands::pick_folder_path, commands::open_in_file_manager,
             commands::detect_archive_tools, commands::archive_compress, commands::archive_extract,
             commands::make_remote_dir, commands::create_remote_file, commands::set_file_permissions,
@@ -1119,6 +1164,7 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
             commands::lan_take_pending_send, commands::lan_queue_offline_file,
             commands::lan_queue_offline_bytes,
             commands::lan_outbox_retention_days, commands::lan_set_outbox_retention_days,
+            commands::lan_set_notify_prefs,
             commands::lan_open_file, commands::lan_open_path,
             commands::lan_reveal_path,
             commands::lan_copy_file, commands::lan_download_received,
@@ -1129,6 +1175,8 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
             commands::lan_save_to_downloads,
             commands::lan_pick_gallery_images, commands::lan_capture_photo,
             commands::lan_request_permission, commands::lan_request_background,
+            commands::lan_background_status, commands::lan_request_battery_exemption,
+            commands::lan_open_autostart_settings,
             commands::lan_scan_qr, commands::lan_camera_state, commands::lan_open_app_settings,
             commands::lan_restore_webview_bg,
             commands::lan_show_notification, commands::lan_set_badge, commands::lan_reveal_transfer,
@@ -1136,7 +1184,11 @@ pub fn run_with_ext_ctx(ext: ProExtension, context: tauri::Context<tauri::Wry>) 
             commands::lan_forget_device,
             commands::lan_take_pending_deep_links,
             commands::lan_notification_status, commands::lan_open_notification_settings,
-            commands::lan_mark_read, tray_unread::lan_set_tray_unread,
+            commands::lan_mark_read, tray_unread::lan_set_tray_unread, tray_unread::lan_get_tray_unread,
+            tray_popup::lan_set_tray_unread_items, tray_popup::tray_popup_get_items,
+            tray_popup::tray_popup_hover, tray_popup::tray_popup_leave,
+            tray_popup::tray_popup_close, tray_popup::tray_popup_open_session,
+            tray_popup::tray_popup_state,
             commands::is_lan_host_mode, commands::lan_image_data, commands::lan_open_with,
             commands::lan_play_video, commands::lan_play_video_in_app,
             commands::lan_diag, commands::lan_probe,

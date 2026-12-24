@@ -539,6 +539,16 @@ impl<'a> LanRepository<'a> {
     pub async fn enqueue_notification(
         &self, title: &str, body: &str, deep_link: &str, session_key: &str, ts: i64,
     ) -> AppResult<()> {
+        // 同一消息因重试/并发在极短时间内重复触发时只入队一次；正常用户两条相同文本间隔远大于 5 秒。
+        sqlx::query(
+            "DELETE FROM lan_notify WHERE ts < ?",
+        ).bind(ts - 7 * 24 * 3600 * 1000).execute(self.pool).await?;
+        let exists = sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM lan_notify WHERE session_key=? AND title=? AND body=? AND ts>=? LIMIT 1",
+        )
+        .bind(session_key).bind(title).bind(body).bind(ts - 5000)
+        .fetch_optional(self.pool).await?;
+        if exists.is_some() { return Ok(()); }
         sqlx::query(
             r#"INSERT INTO lan_notify (title, body, deep_link, session_key, ts, shown)
                VALUES (?, ?, ?, ?, ?, 0)"#,
@@ -548,12 +558,16 @@ impl<'a> LanRepository<'a> {
         Ok(())
     }
 
-    /// 通知器读取未展示的通知
+    /// 通知器读取未展示的通知（只取最近 24 小时，避免跨天积压的旧通知开机集中弹出）
     pub async fn list_pending_notifications(&self) -> AppResult<Vec<(i64, String, String, String, String)>> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
         let rows = sqlx::query(
             r#"SELECT id, title, body, deep_link, session_key FROM lan_notify
-               WHERE shown=0 ORDER BY ts ASC LIMIT 50"#,
-        ).fetch_all(self.pool).await?;
+               WHERE shown=0 AND ts>=? ORDER BY ts ASC LIMIT 50"#,
+        ).bind(now - 24 * 3600 * 1000).fetch_all(self.pool).await?;
         Ok(rows.iter().map(|r| (
             r.get::<i64, _>("id"), r.get("title"), r.get("body"),
             r.get("deep_link"), r.get("session_key"),

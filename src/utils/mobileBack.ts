@@ -54,6 +54,18 @@ function closeTopOverlay(): boolean {
   )
   if (overlays.length === 0) return false
   const top = overlays[overlays.length - 1] as HTMLElement
+  // 移动端设置弹窗：系统返回必须等价于它左上角的返回键（.m-set-back），
+  // 按内部层级逐层回退（叶子详情页 → 设置分组列表 → 关闭设置回到「我的」），
+  // 而不能点隐藏的 .el-dialog__headerbtn 直接关掉整个弹窗退回「我的」一级页。
+  // 只有最上层可见浮层就是设置弹窗时才走这里：若其上方还开着确认框 / 更新弹窗等
+  // .el-overlay，overlays 最后一项是后者，会正常关闭上层浮层。
+  if (top.querySelector('.jc-settings-dialog')) {
+    const settingsBackBtn = top.querySelector('.m-set-back') as HTMLElement | null
+    if (settingsBackBtn) {
+      settingsBackBtn.click()
+      return true
+    }
+  }
   const btn = top.querySelector('.el-dialog__headerbtn, .el-message-box__headerbtn') as HTMLElement | null
   if (btn) {
     btn.click()

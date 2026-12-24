@@ -455,33 +455,55 @@ const sortAsc = ref(true)
 const loading = ref(false)
 const loadError = ref('')
 /** 全屏 loading 覆盖层状态：仅「显式加载」（初始 / 导航 / 手动刷新）时显示；静默自动刷新不触发。
- *  直接在加载开始/结束时同步增删计数，而不是用 watch(loading) 驱动 ——
- *  本地或已缓存目录的列表常在同一个 tick 内 true→false，watcher 只会看到最终的 false，
- *  过渡根本不会渲染（这正是「只有第一次启动 / 只有慢加载才看得到 loading」的原因）。 */
+ *  直接用计数控制，而不是用 watch(loading) 驱动 —— 本地或已缓存目录的列表常在同一个 tick 内
+ *  true→false，watcher 只会看到最终的 false，过渡根本不会渲染。
+ *  另外：遮罩延迟出现（OVERLAY_SHOW_DELAY_MS），并且目标是「全部命中缓存」时根本不进入遮罩，
+ *  避免"双击进目录 → 内容已就位 → 又盖一层加载遮罩"的闪屏。 */
 const overlayLoading = ref(false)
-/** 可见加载的最短展示时长：即使列表 1ms 返回，也让过渡完整播一遍 */
-const OVERLAY_MIN_MS = 350
+/** 延迟出现：加载快于该时长就完全不出现遮罩（本地目录常见 1~20ms，
+ *  之前固定"最短展示 350ms"会让每次双击进目录都闪一下遮罩）。 */
+const OVERLAY_SHOW_DELAY_MS = 180
+/** 一旦真的出现，最短展示时长，避免"闪一下就消失" */
+const OVERLAY_MIN_MS = 160
 let overlayCount = 0
-let overlayFirstShownAt = 0
+/** 遮罩真正出现的时间点；0 表示本轮还没出现（仍在延迟窗口内） */
+let overlayShownAt = 0
+let overlayShowTimer: ReturnType<typeof setTimeout> | null = null
 let overlayHideTimer: ReturnType<typeof setTimeout> | null = null
 /** 组件是否处于可见（被 keep-alive 激活）状态 */
 let pageVisible = true
 /** 不可见期间发生并完成的可见加载：等切回可见时补播一次 loading */
 let overlayReplayPending = false
-/** 开始一次「可见加载」：计数累加，并取消待执行的收起定时器 */
+/** 开始一次「可见加载」：计数累加，并取消待执行的收起定时器。
+ *  遮罩不在开始时立刻出现，而是延迟 OVERLAY_SHOW_DELAY_MS：
+ *  本地/已缓存目录几十毫秒就返回，直接不出现，避免"进目录闪一下"。 */
 function beginOverlayLoading() {
   if (overlayHideTimer) { clearTimeout(overlayHideTimer); overlayHideTimer = null }
-  if (overlayCount === 0) overlayFirstShownAt = Date.now()
   overlayCount++
-  overlayLoading.value = true
+  // 已经在显示（上一轮还没收起）或已有并发加载：保持现状，不重排出现时间
+  if (overlayCount > 1 || overlayLoading.value) return
+  overlayShownAt = 0
+  if (overlayShowTimer) { clearTimeout(overlayShowTimer); overlayShowTimer = null }
+  overlayShowTimer = setTimeout(() => {
+    overlayShowTimer = null
+    overlayShownAt = Date.now()
+    overlayLoading.value = true
+  }, OVERLAY_SHOW_DELAY_MS)
 }
-/** 结束一次「可见加载」：全部结束后按最短展示时长收起；
+/** 结束一次「可见加载」：从未出现过就直接取消（不闪），出现过则按最短展示时长淡出；
  *  若结束时组件不可见，则标记待补播（keep-alive 后台加载完成时用户看不到过渡）。 */
 function endOverlayLoading() {
   overlayCount = Math.max(0, overlayCount - 1)
   if (overlayCount > 0) return
+  // 还在延迟窗口内就结束了：整个加载过程都不显示遮罩
+  if (overlayShowTimer) {
+    clearTimeout(overlayShowTimer)
+    overlayShowTimer = null
+    return
+  }
+  if (!overlayLoading.value) return
   if (!pageVisible) overlayReplayPending = true
-  const remain = OVERLAY_MIN_MS - (Date.now() - overlayFirstShownAt)
+  const remain = OVERLAY_MIN_MS - (Date.now() - overlayShownAt)
   if (overlayHideTimer) clearTimeout(overlayHideTimer)
   // 收起前：先等 Vue 把本次加载的列表刷进 DOM（nextTick），再等一帧确保真正绘制到屏幕，最后才淡出。
   // 否则会出现「列表数据已就绪、但还没画出来，loading 就先消失」的观感。
@@ -490,6 +512,18 @@ function endOverlayLoading() {
       requestAnimationFrame(() => { overlayLoading.value = false; overlayHideTimer = null })
     })
   }, Math.max(0, remain))
+}
+/** 直接补播一次遮罩并收起（keep-alive 后台已完成加载、切回可见时使用） */
+function replayOverlayLoading() {
+  if (overlayShowTimer) { clearTimeout(overlayShowTimer); overlayShowTimer = null }
+  if (overlayHideTimer) { clearTimeout(overlayHideTimer); overlayHideTimer = null }
+  overlayShownAt = Date.now()
+  overlayLoading.value = true
+  overlayHideTimer = setTimeout(() => {
+    nextTick(() => {
+      requestAnimationFrame(() => { overlayLoading.value = false; overlayHideTimer = null })
+    })
+  }, OVERLAY_MIN_MS)
 }
 const baseTextSize = 12
 const baseIconSize = 14
@@ -980,14 +1014,35 @@ function firstUnloadedSeg(segs: string[]): number {
   return segs.length
 }
 
+/** 本次导航是否真的需要发请求。
+ *  全部层级都已缓存时返回 false：此时 ensurePathLoaded 只是遍历内存树，
+ *  再叠加 loading 遮罩就成了"已经进去了、又刷新一下"的闪屏。 */
+function needsFetch(segs: string[]): boolean {
+  if (props.kind === 'local') {
+    if (!localRootsLoaded.value) return true
+    if (isWindows.value) {
+      // 此电脑 = 驱动器列表（内存映射），无需请求
+      if (segs.length === 0) return false
+      if (rootChildren.value.length === 0) return true
+      return firstUnloadedSeg(segs) < segs.length
+    }
+    if (!rootLoaded.value) return true
+    return firstUnloadedSeg(segs) < segs.length
+  }
+  if (!rootLoaded.value) return true
+  return firstUnloadedSeg(segs) < segs.length
+}
+
 /** 确保路径上的每一级目录 children 都已加载（导航/联动统一入口）
  *  opts.silent=true 时（自动刷新调用）：拉取失败保留旧节点、不置 loadError；
  *  opts.silent 缺省（显式导航）：拉取失败把当前节点清空 + 置 loadError（由 fetchChildren 内部完成）。 */
 async function ensurePathLoaded(segs: string[], opts?: { silent?: boolean }) {
   if (!props.sessionId) return
   const silent = !!opts?.silent
+  // 全部命中缓存时不显示遮罩：避免"先进入、再刷新"的闪屏
+  const showOverlay = !silent && needsFetch(segs)
   loading.value = true
-  if (!silent) beginOverlayLoading()
+  if (showOverlay) beginOverlayLoading()
   try {
     if (props.kind === 'local') {
       await ensureLocalRootsAndHome()
@@ -1094,7 +1149,7 @@ async function ensurePathLoaded(segs: string[], opts?: { silent?: boolean }) {
     }
   } finally {
     loading.value = false
-    if (!silent) endOverlayLoading()
+    if (showOverlay) endOverlayLoading()
   }
 }
 
@@ -1488,6 +1543,19 @@ function handleSelectionClick(item: FileNode, e: MouseEvent) {
   shiftAnchorPath.value = item.path
 }
 
+/** 切换路径前预取目标目录内容（仅本地）：
+ *  本地列目录是毫秒级 IPC，先拿到 children 再切路径，用户完全无感；
+ *  否则"先切过去 → 列表空白一帧 → 内容填进来"会看起来像进目录后又刷新了一次。
+ *  超过 PREFETCH_WAIT_MS 仍未返回（网络盘/慢盘）就不再等，交给正常加载流程显示遮罩。 */
+const PREFETCH_WAIT_MS = 150
+async function prefetchLocalDir(item: FileNode) {
+  if (props.kind !== 'local' || item.loaded) return
+  const task = fetchChildren(item.path, { silent: true })
+    .then((children) => { if (children) { item.children = children; item.loaded = true } })
+    .catch(() => { /* 预取失败交给正常加载流程处理 */ })
+  await Promise.race([task, new Promise<void>((resolve) => setTimeout(resolve, PREFETCH_WAIT_MS))])
+}
+
 /** 双击打开：目录进入；文件/符号链接打开文本编辑器 */
 async function openItem(item: FileNode) {
   await ensureRenamingFinishedBeforeAction()
@@ -1495,6 +1563,7 @@ async function openItem(item: FileNode) {
     openInEditor(item)
     return
   }
+  await prefetchLocalDir(item)
   historyBack.value.push([...pathStack.value])
   historyForward.value.length = 0
   if (props.kind === 'local' && isWindows.value) {
@@ -1888,7 +1957,9 @@ async function createInline(kind: 'file' | 'folder') {
       name = `${stem} (${i})${ext}`
     }
     const path = joinFs(currentPath.value, name)
-    if (kind === 'file') {
+    if (props.kind === 'local') {
+      await invoke('create_local_path', { path, isDir: kind === 'folder' })
+    } else if (kind === 'file') {
       await invoke('create_remote_file', { sessionId: props.sessionId, path })
     } else {
       await invoke('make_remote_dir', { sessionId: props.sessionId, path })
@@ -2246,6 +2317,7 @@ async function onColumnClick(colIdx: number, item: FileNode, e: MouseEvent) {
     ? [item.name.endsWith(':') ? item.name : item.name.replace(/[\\/]$/, '')]
     : [...pathStack.value.slice(0, colIdx), item.name]
   if (targetSegs.length === pathStack.value.length && targetSegs.every((seg, i) => seg === pathStack.value[i])) return
+  await prefetchLocalDir(item)
   historyBack.value.push([...pathStack.value])
   historyForward.value.length = 0
   pathStack.value = targetSegs
@@ -2276,6 +2348,7 @@ async function openFromTree(node: FileNode) {
   const cur = pathStack.value
   const same = targetSegs.length === cur.length && targetSegs.every((s, i) => s === cur[i])
   if (same) return
+  await prefetchLocalDir(node)
   historyBack.value.push([...pathStack.value])
   historyForward.value.length = 0
   pathStack.value = targetSegs
@@ -2798,8 +2871,7 @@ onActivated(() => {
   // 用户切回时什么都看不到。这里补播一次，保证「每次进入新会话都能看到加载过渡」。
   if (overlayReplayPending) {
     overlayReplayPending = false
-    beginOverlayLoading()
-    endOverlayLoading()
+    replayOverlayLoading()
   }
 })
 onDeactivated(() => {

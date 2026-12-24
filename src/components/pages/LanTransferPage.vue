@@ -64,7 +64,7 @@
         <template #dropdown>
           <el-dropdown-menu>
             <el-dropdown-item v-for="d in dropdownDevices" :key="d.id" :command="d.id"
-              :class="{ 'is-selected': d.id === store.activeDeviceId, 'is-app-offline': d.appRunning === false, 'is-pinned-row': store.isDevicePinned(d) }">
+              :class="{ 'is-selected': d.id === store.activeDeviceId, 'is-app-offline': d.appRunning === false }">
               <div class="wx-dev-line">
                 <div class="wx-dev-info">
                   <span class="wx-dev-name-row">
@@ -82,11 +82,6 @@
                   </button>
                   <template #dropdown>
                     <el-dropdown-menu>
-                      <el-dropdown-item command="pin" :class="{ 'is-pinned': store.isDevicePinned(d) }">
-                      <svg class="pin-icon" viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
-                        <path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2z" />
-                      </svg><span>{{ store.isDevicePinned(d) ? '取消置顶' : '置顶' }}</span>
-                    </el-dropdown-item>
                       <el-dropdown-item command="alias">
                         <el-icon><EditPen /></el-icon><span>备注</span>
                       </el-dropdown-item>
@@ -157,9 +152,9 @@
       <!-- 左侧：设备列表（移动端改用顶栏下拉选择） -->
       <aside v-if="!store.isMobile" class="wx-sidebar">
         <div class="wx-sidebar-title">设备 <span class="wx-count">{{ store.onlineDeviceCount }}</span></div>
-        <div v-if="store.selectableDevices.length === 0" class="wx-sidebar-empty">未发现设备<br /><span>请确保对方也打开互传</span></div>
+        <div v-if="store.orderedDevices.length === 0" class="wx-sidebar-empty">未发现设备<br /><span>请确保对方也打开互传</span></div>
         <div
-          v-for="d in store.selectableDevices"
+          v-for="d in store.orderedDevices"
           :key="d.id"
           class="wx-contact"
           :class="{ 'is-active': d.id === store.activeDeviceId, 'is-offline': isDeviceOffline(d) || d.appRunning === false, 'is-app-offline': d.appRunning === false }"
@@ -216,6 +211,11 @@
                   <div v-else class="wx-msg-thumb-fallback" @click="m.file.status === 'done' && onPreview(m.file!)">
                     {{ m.file.status === 'receiving' ? `${percent(m.file)}%` : (failedThumbs.has(m.file.id) ? '图片' : '加载中') }}
                   </div>
+                  <!-- 手机端图片快捷保存：一键进系统相册（桌面端没有相册概念，仍用右键「另存为」） -->
+                  <button v-if="store.isMobile && m.file.status === 'done'" type="button" class="wx-thumb-save"
+                    title="保存到相册" @click.stop="onQuickDownload(m.file!)">
+                    <el-icon><Download /></el-icon>
+                  </button>
                   <el-progress v-if="m.file.status === 'receiving'" :percentage="percent(m.file)" :stroke-width="4" :show-text="false" class="wx-thumb-progress" />
                 </div>
                 <!-- 视频：封面预览 + 播放按钮（微信式） -->
@@ -240,7 +240,7 @@
                         <span v-if="m.file.status === 'receiving' && speedText(m.file)" class="wx-file-speed">{{ speedText(m.file) }}</span>
                         <span v-if="m.file.status === 'done' && avgText(m.file)" class="wx-file-speed">{{ avgText(m.file) }}</span>
                         <button v-if="m.file.status === 'done'" class="wx-icon-btn" title="打开所在目录" @click.stop="onRevealFile(m.file!)"><el-icon><FolderOpened /></el-icon></button>
-                        <button v-if="m.file.status === 'done'" class="wx-icon-btn" title="下载/另存为" @click.stop="onSaveAs(m.file!)"><el-icon><Download /></el-icon></button>
+                        <button v-if="m.file.status === 'done'" class="wx-icon-btn" :title="quickSaveTitle(m.file!)" @click.stop="onQuickDownload(m.file!)"><el-icon><Download /></el-icon></button>
                       </div>
                     </div>
                     <el-progress v-if="m.file.status === 'receiving'" :percentage="percent(m.file)" :stroke-width="4" :show-text="false" />
@@ -267,7 +267,7 @@
                         <span v-if="m.file.status === 'receiving' && speedText(m.file)" class="wx-file-speed">{{ speedText(m.file) }}</span>
                         <span v-if="m.file.status === 'done' && avgText(m.file)" class="wx-file-speed">{{ avgText(m.file) }}</span>
                         <button v-if="m.file.status === 'done'" class="wx-icon-btn" title="打开所在目录" @click.stop="onRevealFile(m.file!)"><el-icon><FolderOpened /></el-icon></button>
-                        <button v-if="m.file.status === 'done'" class="wx-icon-btn" title="下载（另存为）" @click.stop="onSaveAs(m.file!)"><el-icon><Download /></el-icon></button>
+                        <button v-if="m.file.status === 'done'" class="wx-icon-btn" :title="quickSaveTitle(m.file!)" @click.stop="onQuickDownload(m.file!)"><el-icon><Download /></el-icon></button>
                       </div>
                     </div>
                     <el-progress v-if="m.file.status === 'receiving'" :percentage="percent(m.file)" :stroke-width="4" :show-text="false" />
@@ -511,20 +511,25 @@ function deviceKeys(d: LanDevice): string[] {
     [d.id, d.installationId, `name:${d.name}`].filter((key): key is string => Boolean(key)),
   ))
 }
-/** 设备列表 / 设备下拉里显示的未读数：旧 ID 与名称桶只用于兼容消息，不重复计数。 */
-function deviceUnread(d: LanDevice): number { return unread.lanOf(d.installationId || d.id) }
+/** 设备列表 / 设备下拉里显示的未读数：合并旧设备 ID、安装 ID 与名称桶（全局按消息 id 去重，不会重复计）。 */
+function deviceUnread(d: LanDevice): number { return unread.lanOf(deviceKeys(d)) }
 
-/** 除当前会话外，其他设备会话的未读数；移动端顶栏据此提示有未读，引导展开下拉切换。 */
+/** 除当前会话外，其他可切换设备会话的未读数；只按真实可选设备求和，避免无归属残留桶让红点常亮。 */
 const otherUnread = computed(() => {
-  const active = store.activeDevice
-  const activeCount = active ? deviceUnread(active) : 0
-  return Math.max(0, unread.lanTotal - activeCount)
+  const activeKey = store.activeDevice ? (store.activeDevice.installationId || store.activeDevice.id) : ''
+  let total = 0
+  for (const d of store.orderedDevices) {
+    const key = d.installationId || d.id
+    if (activeKey && key === activeKey) continue
+    total += deviceUnread(d)
+  }
+  return total
 })
 
 /**
  * 互传页是否处于「用户可见的前台」：
  * keep-alive 激活 + 窗口未隐藏 +（移动端直接视为可见；桌面端要求窗口有焦点）。
- * 满足时当前活跃设备的未读清零（微信式）。
+ * 满足时仅当前正在查看的活跃设备未读清零（微信式）；其它设备保持未读角标。
  */
 const pageActivated = ref(false)
 const pageForeground = ref(false)
@@ -532,8 +537,7 @@ function computeForeground(): boolean {
   return document.visibilityState === 'visible' && (store.isMobile || document.hasFocus())
 }
 function clearForegroundUnread() {
-  if (store.isMobile) store.markActiveSessionRead()
-  else store.markAllSessionsRead()
+  store.markActiveSessionRead()
 }
 function syncPageForeground() {
   pageForeground.value = pageActivated.value && computeForeground()
@@ -836,10 +840,8 @@ function onBack() {
   dockStore.clearMobileSubPages()
   dockStore.setActivePage(MOBILE_DEFAULT_DOCK_PAGE)
 }
-/** 顶部下拉：与系统分享选择器共用同一设备列表；置顶设备排最前 */
-const dropdownDevices = computed(() =>
-  [...store.selectableDevices].sort((a, b) =>
-    Number(store.isDevicePinned(b)) - Number(store.isDevicePinned(a))))
+/** 顶部下拉：与系统分享选择器共用设备集合，按「在线优先 + 上次选中」排序 */
+const dropdownDevices = computed(() => store.orderedDevices)
 function isDeviceOffline(device: LanDevice) {
   return !isDeviceOnline(device)
 }
@@ -875,14 +877,9 @@ function deviceStatus(device: LanDevice): 'online' | 'offline' {
 function onDeviceCommand(id: string) {
   store.selectDevice(String(id))
 }
-function onTogglePin(device: LanDevice) {
-  store.toggleDevicePinned(device)
-  ElMessage.success(store.isDevicePinned(device) ? '已置顶该设备' : '已取消置顶')
-}
-/** 设备三点二级菜单：置顶 / 备注 / 删除 */
+/** 设备三点二级菜单：备注 / 删除 */
 function onDeviceAction(device: LanDevice, cmd: string) {
-  if (cmd === 'pin') onTogglePin(device)
-  else if (cmd === 'alias') openDeviceAlias(device)
+  if (cmd === 'alias') openDeviceAlias(device)
   else if (cmd === 'delete') onDeleteDevice(device)
 }
 function onDeleteDevice(device: LanDevice) {
@@ -926,6 +923,9 @@ async function onOpenPerfLog() {
 onActivated(() => {
   pageActivated.value = true
   syncPageForeground()
+  // 每次进入互传页：按「在线优先 + 上次选中」重新定序并选好默认设备
+  // （排序锚点只在此刻刷新，页内点选设备不会让列表跳动）
+  store.enterTransferPage()
   // 冷启动时 bootstrap 可能仍在后台订阅事件/恢复历史；先等内核就绪再拉状态，
   // 避免 lan_status 抢在 lan_start 前构造单例导致首点互传卡住。
   if (store.isMobile) void (async () => { await store.ready; await store.refresh() })()
@@ -1137,8 +1137,9 @@ async function onPickImages() {
     let images: GalleryImage[] = []
     try {
       // 超时兜底：原生回调丢失时不能让 UI 永久停在「正在选择」。
-      // includeVideo：相册里同时显示图片与视频，选中视频直接走同一条发送链路。
-      images = await invoke<GalleryImage[]>('lan_pick_gallery_images', { includeVideo: true }, { timeoutMs: 120000 }) || []
+      // 左下角「从相册选图」固定走纯图片相册选择器：includeVideo=true 会带 */* MIME，
+      // 在 MIUI 等 ROM 上被文件管理器接管，打开的就不再是相册。
+      images = await invoke<GalleryImage[]>('lan_pick_gallery_images', { includeVideo: false }) || []
     } catch (e: any) {
       const msg = String(e?.message || e)
       // 用户在系统相册里取消，不应再退回文件选择器
@@ -2124,24 +2125,7 @@ async function onVideoError() {
 async function onSaveVideoToGallery() {
   const t = videoTransfer.value
   if (!t) return
-  try {
-    const source = await resolveSourcePath(t)
-    await invoke('lan_save_media_store', {
-      source, name: t.name, mime: t.mime || 'video/mp4',
-    })
-    ElMessage.success('已保存到系统相册')
-  } catch (e: any) {
-    // 鸿蒙卓易通等兼容层下 MediaStore 可能不可用；退回到公共下载目录，保证文件可找到。
-    try {
-      const source = await resolveSourcePath(t)
-      await invoke('lan_save_to_downloads', {
-        source, name: t.name, mime: t.mime || 'video/mp4',
-      })
-      ElMessage.success('已保存到 下载/JC Shell（系统相册写入失败）')
-    } catch (fallbackError: any) {
-      ElMessage.error(String(fallbackError?.message || e?.message || e))
-    }
-  }
+  await saveMediaToGallery(t)
 }
 
 // ---- 文档应用内预览 ----
@@ -2414,13 +2398,51 @@ async function resolveSourcePath(t: LanTransfer): Promise<string> {
 /** 保存到系统相册（Android 走 MediaStore，真正在相册 App 里可见） */
 async function saveOneToGallery(t: LanTransfer): Promise<void> {
   const source = await resolveSourcePath(t)
-  await invoke('lan_save_media_store', { source, name: t.name, mime: t.mime || 'image/jpeg' })
+  const mime = t.mime || (isVideoFile(t) ? 'video/mp4' : 'image/jpeg')
+  await invoke('lan_save_media_store', { source, name: t.name, mime })
 }
-async function onSaveToGallery(t: LanTransfer) {
+/** 存相册 + 兼容层兜底：MediaStore 不可用时退到公共下载目录，保证文件找得到 */
+async function saveMediaToGallery(t: LanTransfer): Promise<void> {
   try {
     await saveOneToGallery(t)
     ElMessage.success('已保存到系统相册')
-  } catch (e: any) { ElMessage.error(String(e?.message || e)) }
+  } catch (e: any) {
+    const msg = String(e?.message || e)
+    // Android 9 及以下首次保存会弹系统存储权限框；用户拒绝时直接给出明确指引，不再连锁弹第二个权限框
+    if (msg.includes('存储权限')) {
+      ElMessage.error(msg)
+      return
+    }
+    try {
+      const source = await resolveSourcePath(t)
+      const mime = t.mime || (isVideoFile(t) ? 'video/mp4' : 'image/jpeg')
+      await invoke('lan_save_to_downloads', { source, name: t.name, mime })
+      ElMessage.success('已保存到 下载/JC Shell（系统相册写入失败）')
+    } catch (fallbackError: any) {
+      ElMessage.error(String(fallbackError?.message || msg))
+    }
+  }
+}
+async function onSaveToGallery(t: LanTransfer) {
+  await saveMediaToGallery(t)
+}
+
+/** 快捷下载按钮的提示文案：手机端图片/视频是「存相册」，其余是「另存为」 */
+function quickSaveTitle(t: LanTransfer): string {
+  return store.isMobile && (isImageFile(t) || isVideoFile(t)) ? '保存到相册' : '下载/另存为'
+}
+
+/**
+ * 消息气泡上的快捷下载：
+ * 手机端收到图片 / 视频 → 直接写入系统相册（相册 App 里可见）；
+ * 其余情况（桌面端、普通文件）→ 仍弹「另存为」让用户选位置。
+ */
+async function onQuickDownload(t: LanTransfer) {
+  if (store.isMobile && (isImageFile(t) || isVideoFile(t))) {
+    await saveMediaToGallery(t)
+    return
+  }
+  await onSaveAs(t)
 }
 
 /** 另存为：桌面选择本地路径，Android 选择系统文件选择器中的任意可写入位置。 */
@@ -2467,32 +2489,7 @@ html body .wx-alert .el-alert__icon { color: #0e8f82 !important; }
 .wx-dev-popper .wx-dev-name-row { gap: 8px; }
 .wx-dev-popper .wx-dev-status { margin: 0 3px; }
 .wx-dev-popper .wx-dev-badge { margin: 0 3px; }
-/* 置顶设备：左上角蓝色直角三角，两条直角边贴住条目左边和上边 */
 .wx-dev-popper .el-dropdown-menu__item { position: relative; overflow: hidden; }
-.wx-dev-popper .el-dropdown-menu__item.is-pinned-row { padding-left: 20px !important; }
-.wx-dev-popper .el-dropdown-menu__item.is-pinned-row::before {
-  content: ''; position: absolute; left: 0; top: 0; width: 0; height: 0;
-  border-top: 15px solid #409eff; border-right: 15px solid transparent;
-}
-@media (max-width: 860px) {
-  html body .el-message {
-    top: 4px !important;
-    background: transparent !important;
-    border: 0 !important;
-    box-shadow: none !important;
-    padding: 0 !important;
-    pointer-events: none !important;
-  }
-  html body .el-message .el-message__icon { display: none !important; }
-  html body .el-message .el-message__content {
-    background: transparent !important;
-    color: #35d99a !important;
-    font-size: 13px;
-    padding: 0 6px;
-    text-shadow: 0 1px 3px rgba(0, 0, 0, .95), 0 0 8px rgba(0, 0, 0, .7);
-  }
-  html body .el-message .el-message__closeBtn { display: none !important; }
-}
 </style>
 
 <style scoped>
@@ -2502,7 +2499,7 @@ html body .wx-alert .el-alert__icon { color: #0e8f82 !important; }
 .wx-mtop-btn { border: 0; background: transparent; color: var(--jc-text); width: 40px; height: 40px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; flex-shrink: 0; }
 .wx-mtop-dev { flex: 1; min-width: 0; display: flex; justify-content: center; }
 .wx-mtop-title { border: 0; background: transparent; color: var(--jc-text); display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 4px 8px; cursor: pointer; }
-.wx-mtop-dot { width: 8px; height: 8px; border-radius: 50%; background: #f04b4b; flex-shrink: 0; }
+.wx-mtop-dot { width: 8px; height: 8px; border-radius: 50%; background: #f04b4b; flex-shrink: 0; margin: 0 4px; }
 .wx-mtop-copy { display: flex; flex-direction: column; align-items: center; gap: 3px; min-width: 0; }
 .wx-mtop-name { max-width: min(52vw, 260px); font-size: 15px; line-height: 20px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wx-mtop-meta { display: flex; flex-direction: column; align-items: center; font-size: 11px; line-height: 14px; color: var(--jc-text-muted); }
@@ -2608,8 +2605,15 @@ html body .wx-alert .el-alert__icon { color: #0e8f82 !important; }
 .wx-file { display: flex; align-items: center; gap: 10px; width: 260px; max-width: 100%; min-width: 0; flex-shrink: 0; }
 .wx-file-icon { flex-shrink: 0; display: block; }
 .wx-file-icon.is-doc { filter: drop-shadow(0 2px 4px rgba(0, 0, 0, .18)); }
-.wx-file--image { display: flex; flex-direction: column; gap: 4px; }
+.wx-file--image { display: flex; flex-direction: column; gap: 4px; position: relative; }
 .wx-msg-thumb { width: 160px; height: auto; max-height: 180px; object-fit: cover; border-radius: 8px; cursor: zoom-in; display: block; background: var(--jc-bg-soft); }
+/* 手机端图片右下角的快捷存相册按钮：半透明圆底 + 白色图标，不遮挡缩略图主体 */
+.wx-thumb-save {
+  position: absolute; right: 6px; bottom: 6px; width: 28px; height: 28px; border: 0; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center; cursor: pointer;
+  background: rgba(0, 0, 0, .45); color: #fff; backdrop-filter: blur(2px);
+}
+.wx-thumb-save:active { background: rgba(0, 0, 0, .62); }
 .wx-msg-thumb-fallback { width: 160px; height: 120px; border-radius: 8px; background: var(--jc-bg-soft); color: var(--jc-text-muted); display: flex; align-items: center; justify-content: center; font-size: 12px; cursor: zoom-in; }
 .wx-thumb-progress { width: 160px; }
 .wx-file-info { flex: 1; min-width: 0; }
@@ -2687,8 +2691,6 @@ html body .wx-alert .el-alert__icon { color: #0e8f82 !important; }
 .wx-dev-status { font-size: 11px; color: var(--jc-text-muted); flex-shrink: 0; }
 .wx-dev-status.is-online { color: #67c23a; }
 .wx-dev-line > .el-dropdown { flex: 0 0 auto; display: inline-flex; margin-left: auto; }
-/* 置顶设备：轻微背景区分，不做太重 */
-.wx-dev-popper .el-dropdown-menu__item.is-pinned-row { background: rgba(64, 158, 255, .08); }
 /* 弹窗 teleport 到 body，必须用 popper-class 命中；强制条目撑满菜单宽度，三点按钮落到最右 */
 .wx-dev-popper { min-width: 280px; }
 .wx-dev-popper .el-dropdown__list,
@@ -2701,8 +2703,6 @@ html body .wx-alert .el-alert__icon { color: #0e8f82 !important; }
 .wx-dev-more:hover { background: var(--jc-hover, rgba(128,128,128,.1)); color: var(--jc-accent); }
 .wx-dev-menu .el-dropdown-menu__item { display: flex; align-items: center; gap: 8px; }
 .wx-dev-menu .el-dropdown-menu__item.is-danger { color: #e5484d; }
-.wx-dev-menu .el-dropdown-menu__item.is-pinned { color: var(--jc-accent); }
-.wx-dev-menu .el-dropdown-menu__item.is-pinned .pin-icon { color: var(--jc-accent); }
 .wx-dev-alias-tip { margin-top: 10px; font-size: 12px; color: var(--jc-text-muted); }
 .wx-dev-hostname { font-size: 11px; color: var(--jc-text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wx-dev-name { font-size: 13px; }

@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "默认 capability",
-  "windows": ["main", "settings", "term-*", "tab-ghost"],
+  "windows": ["main", "settings", "term-*", "tab-ghost", "tray-popup"],
   "permissions": [
     "core:default",
     "core:event:allow-listen",

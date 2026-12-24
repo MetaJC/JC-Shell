@@ -264,6 +264,12 @@ pub fn lan_set_outbox_retention_days(days: u32) -> AppResult<()> {
     lan_outbox::set_retention_days(days as u64)
 }
 
+/// 桌面消息系统通知开关：仅「在软件运行时开启通知」，独立通知器进程读取同一共享文件
+#[tauri::command]
+pub fn lan_set_notify_prefs(in_running: bool) -> AppResult<()> {
+    crate::services::lan_notify_pref::set_in_running(in_running)
+}
+
 /// 启动互传服务的内核实现（供命令与后台模式共用）
 pub async fn lan_start_inner(app: &AppHandle) -> AppResult<LanSelfInfo> {
     // V2：先初始化共享 DB（SYSTEM 服务与用户 GUI 共用同一份历史）
@@ -312,9 +318,33 @@ pub async fn lan_stop() -> AppResult<()> {
 /// 下发「切到后台后保持互传连接」用户设置（移动端）。保活服务的实际启停由
 /// Rust 按前后台状态 + 在途传输统一裁决（evaluate_keepalive），前端只同步开关值。
 #[tauri::command]
-pub fn lan_keepalive_config(app: AppHandle, bg_enabled: bool) -> AppResult<()> {
+pub async fn lan_keepalive_config(app: AppHandle, bg_enabled: bool) -> AppResult<()> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_lan_keepalive::LanKeepAliveExt;
+        let _ = app.lan_keepalive().set_keepalive_config(bg_enabled).await;
+    }
     LanService::get_or_init(&app).set_keepalive_background(bg_enabled);
     Ok(())
+}
+
+/// 打开厂商自启动管理页（MIUI 等国产 ROM 自启动拦截会影响进程重启与开机恢复）
+#[tauri::command]
+pub async fn lan_open_autostart_settings(app: AppHandle) -> AppResult<()> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_lan_keepalive::LanKeepAliveExt;
+        app.lan_keepalive()
+            .open_autostart_settings()
+            .await
+            .map_err(|e| AppError::Internal(format!("打开自启动设置失败: {e}")))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(())
+    }
 }
 
 /// 当前状态（本机信息 + 在线设备 + 传输记录）
@@ -1360,6 +1390,49 @@ pub async fn lan_request_background(app: AppHandle) -> AppResult<serde_json::Val
     }
 }
 
+/// 「我的 → 后台离线接收」：查询系统侧真实状态（通知授权 / 电池优化白名单 / 保活服务）
+#[tauri::command]
+pub async fn lan_background_status(app: AppHandle) -> AppResult<serde_json::Value> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_lan_keepalive::LanKeepAliveExt;
+        let res = tokio::task::spawn_blocking(move || app.lan_keepalive().background_status())
+            .await
+            .map_err(|e| AppError::Internal(format!("查询后台状态失败: {e}")))?;
+        res.map_err(|e| AppError::Internal(format!("查询后台状态失败: {e}")))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(serde_json::json!({
+            "notificationsGranted": true,
+            "batteryOptimizationIgnored": true,
+            "serviceActive": false
+        }))
+    }
+}
+
+/// 「我的 → 后台离线接收」：申请电池优化白名单（系统授权弹窗优先，不支持时回退对应设置页）
+#[tauri::command]
+pub async fn lan_request_battery_exemption(app: AppHandle) -> AppResult<serde_json::Value> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_lan_keepalive::LanKeepAliveExt;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            app.lan_keepalive().request_battery_exemption(),
+        )
+        .await
+        .map_err(|_| AppError::Internal("打开电池优化设置未收到系统响应".into()))?
+        .map_err(|e| AppError::Internal(format!("申请电池优化白名单失败: {e}")))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(serde_json::json!({ "shown": false, "batteryOptimizationIgnored": true }))
+    }
+}
+
 #[tauri::command]
 pub async fn lan_scan_qr(app: AppHandle) -> AppResult<serde_json::Value> {
     #[cfg(target_os = "android")]
@@ -1625,6 +1698,7 @@ pub async fn lan_save_media_store(app: AppHandle, source: String, name: String, 
         use tauri_plugin_lan_keepalive::LanKeepAliveExt;
         app.lan_keepalive()
             .save_to_gallery(source, name, mime)
+            .await
             .map_err(|e| crate::common::AppError::Internal(format!("保存到相册失败: {e}")))
     }
     #[cfg(not(mobile))]
@@ -1644,6 +1718,7 @@ pub async fn lan_save_to_downloads(app: AppHandle, source: String, name: String,
         use tauri_plugin_lan_keepalive::LanKeepAliveExt;
         app.lan_keepalive()
             .save_to_downloads(source, name, mime)
+            .await
             .map_err(|e| crate::common::AppError::Internal(format!("保存到下载目录失败: {e}")))
     }
     #[cfg(not(mobile))]

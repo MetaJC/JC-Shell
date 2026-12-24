@@ -100,9 +100,13 @@ export const useEditorStore = defineStore('editor', () => {
     activeId.value = id
     visible.value = true
     try {
-      const bytes = await invoke<number[]>('read_remote_file', {
-        sessionId, path, maxBytes: EDITOR_MAX_BYTES
-      }, { timeoutMs: READ_FILE_TIMEOUT_MS })
+      const bytes = tab.kind === 'local'
+        ? await invoke<number[]>('read_local_file_bytes', {
+          path, maxBytes: EDITOR_MAX_BYTES
+        }, { timeoutMs: READ_FILE_TIMEOUT_MS })
+        : await invoke<number[]>('read_remote_file', {
+          sessionId, path, maxBytes: EDITOR_MAX_BYTES
+        }, { timeoutMs: READ_FILE_TIMEOUT_MS })
       const u8 = new Uint8Array(bytes)
       tab.rawBytes = u8
       // 前 8KB 含 NUL → 疑似二进制
@@ -127,12 +131,20 @@ export const useEditorStore = defineStore('editor', () => {
     tab.saving = true
     tab.error = ''
     try {
-      await invoke('write_remote_file', {
-        sessionId: tab.sessionId,
-        path: tab.path,
-        content: tab.content,
-        encoding: tab.encoding
-      })
+      if (tab.kind === 'local') {
+        await invoke('write_local_file', {
+          path: tab.path,
+          content: tab.content,
+          encoding: tab.encoding
+        })
+      } else {
+        await invoke('write_remote_file', {
+          sessionId: tab.sessionId,
+          path: tab.path,
+          content: tab.content,
+          encoding: tab.encoding
+        })
+      }
       tab.savedContent = tab.content
       tab.rawBytes = null
       return ''
@@ -164,9 +176,13 @@ export const useEditorStore = defineStore('editor', () => {
     tab.loading = true
     tab.error = ''
     try {
-      const bytes = await invoke<number[]>('read_remote_file', {
-        sessionId: tab.sessionId, path: tab.path, maxBytes: EDITOR_MAX_BYTES
-      }, { timeoutMs: READ_FILE_TIMEOUT_MS })
+      const bytes = tab.kind === 'local'
+        ? await invoke<number[]>('read_local_file_bytes', {
+          path: tab.path, maxBytes: EDITOR_MAX_BYTES
+        }, { timeoutMs: READ_FILE_TIMEOUT_MS })
+        : await invoke<number[]>('read_remote_file', {
+          sessionId: tab.sessionId, path: tab.path, maxBytes: EDITOR_MAX_BYTES
+        }, { timeoutMs: READ_FILE_TIMEOUT_MS })
       const u8 = new Uint8Array(bytes)
       tab.rawBytes = u8
       tab.binary = u8.subarray(0, Math.min(8192, u8.length)).includes(0)

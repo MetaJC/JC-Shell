@@ -46,6 +46,7 @@ class VideoPlayerActivity : Activity() {
         const val EXTRA_URI = "jc_video_uri"
         const val EXTRA_NAME = "jc_video_name"
         private const val AUTO_HIDE_MS = 3000L
+        private const val REQ_SAVE_STORAGE = 4201
     }
 
     private var video: VideoView? = null
@@ -65,6 +66,8 @@ class VideoPlayerActivity : Activity() {
     private var sourceName: String = "视频"
     private var rotated = false
     private var seeking = false
+    /** 切后台/被其他界面遮挡前是否正在播放：onResume 只恢复此前在播的，用户手动暂停的不自动起播 */
+    private var wasPlayingBeforePause = false
 
     private val uiHandler = Handler(Looper.getMainLooper())
     private val hideControls = Runnable { hideControls() }
@@ -124,7 +127,7 @@ class VideoPlayerActivity : Activity() {
         closeBtn.setOnClickListener { finish() }
         root.addView(closeBtn)
 
-        // 居中大播放/暂停提示（暂停时显示三角）
+        // 居中播放提示：仅暂停时显示三角播放键；播放中隐藏，点屏幕即可暂停
         centerIndicator = ImageView(this).apply {
             setImageResource(R.drawable.ic_vp_play)
             isClickable = true
@@ -290,9 +293,9 @@ class VideoPlayerActivity : Activity() {
     private fun syncPlayState() {
         val playing = video?.isPlaying == true
         centerIndicator?.apply {
-            setImageResource(if (playing) R.drawable.ic_vp_pause else R.drawable.ic_vp_play)
-            alpha = if (playing) 0.45f else 1f
-            visibility = View.VISIBLE
+            setImageResource(R.drawable.ic_vp_play)
+            alpha = 1f
+            visibility = if (playing) View.GONE else View.VISIBLE
         }
         if (playing) scheduleAutoHide() else uiHandler.removeCallbacks(hideControls)
     }
@@ -412,38 +415,88 @@ class VideoPlayerActivity : Activity() {
         rotate.visibility = if (controlsPanel?.visibility == View.VISIBLE) View.VISIBLE else View.GONE
     }
 
-    /** 写入系统视频相册（Movies/JC Shell），读取来源 content URI 流。 */
+    /** 写入系统视频相册（Movies/JC Shell）。Android 9 及以下需先取得 WRITE_EXTERNAL_STORAGE 运行时权限。 */
     private fun saveToGallery() {
-        try {
-            val resolver = contentResolver
-            val values = android.content.ContentValues().apply {
-                put(Video.Media.DISPLAY_NAME, sourceName)
-                put(Video.Media.MIME_TYPE, "video/mp4")
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    put(Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/JC Shell")
-                    put(Video.Media.IS_PENDING, 1)
-                }
-            }
-            val uri = resolver.insert(Video.Media.EXTERNAL_CONTENT_URI, values)
-                ?: throw IllegalStateException("无法创建视频条目")
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P &&
+            checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) !=
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.WRITE_EXTERNAL_STORAGE), REQ_SAVE_STORAGE)
+            return
+        }
+        val mime = videoMime()
+        val name = sourceName.ifBlank { "video_${System.currentTimeMillis()}.mp4" }
+        val uri = sourceUri
+        Toast.makeText(this, "正在保存到相册…", Toast.LENGTH_SHORT).show()
+        Thread {
             try {
-                resolver.openOutputStream(uri)?.use { out ->
-                    resolver.openInputStream(sourceUri)?.use { input -> input.copyTo(out) }
-                        ?: throw IllegalStateException("无法读取视频")
-                } ?: throw IllegalStateException("无法写入视频")
-            } catch (e: Exception) {
-                resolver.delete(uri, null, null)
-                throw e
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val done = android.content.ContentValues().apply {
-                    put(Video.Media.IS_PENDING, 0)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val resolver = contentResolver
+                    val values = android.content.ContentValues().apply {
+                        put(Video.Media.DISPLAY_NAME, name)
+                        put(Video.Media.MIME_TYPE, mime)
+                        put(Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/JC Shell")
+                        put(Video.Media.IS_PENDING, 1)
+                    }
+                    val target = resolver.insert(Video.Media.EXTERNAL_CONTENT_URI, values)
+                        ?: throw IllegalStateException("无法创建视频条目")
+                    try {
+                        resolver.openOutputStream(target)?.use { out ->
+                            resolver.openInputStream(uri)?.use { input -> input.copyTo(out) }
+                                ?: throw IllegalStateException("无法读取视频")
+                        } ?: throw IllegalStateException("无法写入视频")
+                    } catch (e: Exception) {
+                        resolver.delete(target, null, null)
+                        throw e
+                    }
+                    val done = android.content.ContentValues().apply {
+                        put(Video.Media.IS_PENDING, 0)
+                    }
+                    resolver.update(target, done, null, null)
+                } else {
+                    val dir = File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                        "JC Shell"
+                    ).apply { mkdirs() }
+                    val dst = File(dir, name)
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        dst.outputStream().use { out -> input.copyTo(out) }
+                    } ?: throw IllegalStateException("无法读取视频")
+                    // Android 9 复制落盘后必须触发媒体扫描，否则文件在磁盘里但系统相册不显示
+                    android.media.MediaScannerConnection.scanFile(
+                        this@VideoPlayerActivity, arrayOf(dst.absolutePath), arrayOf(mime), null
+                    )
                 }
-                resolver.update(uri, done, null, null)
+                runOnUiThread {
+                    if (!isFinishing) Toast.makeText(this, "已保存到相册", Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    if (!isFinishing) Toast.makeText(this, "保存失败: ${e.message}", Toast.LENGTH_LONG).show()
+                }
             }
-            Toast.makeText(this, "已保存到相册", Toast.LENGTH_SHORT).show()
-        } catch (e: Exception) {
-            Toast.makeText(this, "保存失败: ${e.message}", Toast.LENGTH_LONG).show()
+        }.start()
+    }
+
+    private fun videoMime(): String {
+        val ext = sourceName.substringAfterLast('.', "").lowercase()
+        val guessed = if (ext.isNotBlank()) {
+            android.webkit.MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+        } else null
+        return if (guessed?.startsWith("video/") == true) guessed else "video/mp4"
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_SAVE_STORAGE) return
+        if (grantResults.isNotEmpty() && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            saveToGallery()
+        } else {
+            Toast.makeText(
+                this,
+                "未授予存储权限，无法保存到相册。请在系统设置的权限管理中为 JC Shell 开启存储权限",
+                Toast.LENGTH_LONG
+            ).show()
         }
     }
 
@@ -507,15 +560,18 @@ class VideoPlayerActivity : Activity() {
     }
 
     override fun onPause() {
+        wasPlayingBeforePause = video?.isPlaying == true
         video?.pause()
+        syncPlayState()
         super.onPause()
     }
 
     override fun onResume() {
         super.onResume()
         video?.let { player ->
-            if (player.currentPosition < player.duration) player.start()
+            if (wasPlayingBeforePause && player.currentPosition < player.duration) player.start()
         }
+        syncPlayState()
     }
 
     override fun onDestroy() {

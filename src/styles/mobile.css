@@ -125,10 +125,11 @@ html.jc-platform-mobile .settings-sidebar { display: none !important; }
 html.jc-platform-mobile .jc-settings-dialog .settings-main-header {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 0;
 }
 html.jc-platform-mobile .m-set-back {
   flex-shrink: 0;
+  margin-right: 10px;
   width: 32px;
   height: 32px;
   display: flex;
@@ -144,14 +145,17 @@ html.jc-platform-mobile .m-set-back {
   -webkit-tap-highlight-color: transparent;
 }
 html.jc-platform-mobile .m-set-back:active { background: var(--jc-bg-hover); }
-/* 一级分组列表：iOS 设置风格的单元格列表 */
+/* 设置分组列表（「我的」→ 设置 的下一级菜单）：与「我的」一级菜单 m-cell 同一标准。
+   同样不用 flex gap（Chrome 80 / Android 9 WebView 不支持，会导致图标与文字贴死），
+   统一由 .m-set-root__icon 的 margin-right: 14px 提供图标与文字间距。 */
 html.jc-platform-mobile .m-set-root { display: flex; flex-direction: column; }
 html.jc-platform-mobile .m-set-root__cell {
-  height: 50px;
+  min-height: 54px;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 0 4px;
+  gap: 0;
+  padding: 0 14px;
   border: 0;
   border-top: 1px solid var(--jc-border);
   background: transparent;
@@ -159,32 +163,60 @@ html.jc-platform-mobile .m-set-root__cell {
   font-size: 15px;
   text-align: left;
   cursor: pointer;
+  outline: none;
   -webkit-tap-highlight-color: transparent;
 }
 html.jc-platform-mobile .m-set-root__cell:first-child { border-top: 0; }
 /* 分组边界：不再留空隙 —— 空隙会与上一行连成一体，让该行看起来比其他行高；
-   统一 50px 行高 + 分割线（与桌面菜单一致仅以分组线区分） */
+   统一行高 + 分割线（与桌面菜单一致仅以分组线区分） */
 html.jc-platform-mobile .m-set-root__cell.is-new-group { margin-top: 0; }
 html.jc-platform-mobile .m-set-root__cell:active { background: var(--jc-bg-hover); }
 /* 点按菜单返回一级页后，WebView 会在单元格上残留 focus 外圈（画在单元格
    外侧，看起来像这一行比别的宽）→ 一律去掉；触摸端也不需要键盘焦点环 */
 html.jc-platform-mobile .m-set-root__cell:focus,
 html.jc-platform-mobile .m-set-root__cell:focus-visible { outline: none !important; }
-html.jc-platform-mobile .m-set-root__icon { color: var(--jc-text-muted); }
+html.jc-platform-mobile .m-set-root__icon { flex-shrink: 0; margin-right: 14px; color: var(--jc-text-muted); font-size: 20px !important; }
 html.jc-platform-mobile .m-set-root__label { flex: 1; min-width: 0; }
-html.jc-platform-mobile .m-set-root__arrow { color: var(--jc-text-muted); opacity: 0.6; }
+html.jc-platform-mobile .m-set-root__arrow { flex-shrink: 0; margin-left: 8px; color: var(--jc-text-muted); opacity: 0.6; }
+
+/* ========== 子级菜单统一标准（与「我的」一级菜单一致） ==========
+   覆盖设置弹窗左侧菜单 .menu-item、长按/上下文菜单 .menu-item、
+   Element 下拉菜单 .el-dropdown-menu__item、el-menu 的菜单项/子菜单标题：
+   全部清掉 flex gap（旧内核不支持），图标右侧固定 14px 间距，文字左对齐撑开。 */
+html.jc-platform-mobile .menu-item { gap: 0; }
+html.jc-platform-mobile .menu-item > .el-icon,
+html.jc-platform-mobile .menu-item > svg,
+html.jc-platform-mobile .menu-item > i {
+  flex-shrink: 0;
+  margin-right: 14px;
+}
+html.jc-platform-mobile .el-dropdown-menu__item,
+html.jc-platform-mobile .el-menu-item,
+html.jc-platform-mobile .el-sub-menu__title { gap: 0; }
+html.jc-platform-mobile .el-dropdown-menu__item > .el-icon,
+html.jc-platform-mobile .el-dropdown-menu__item > svg,
+html.jc-platform-mobile .el-menu-item > .el-icon,
+html.jc-platform-mobile .el-menu-item > svg,
+html.jc-platform-mobile .el-sub-menu__title > .el-icon,
+html.jc-platform-mobile .el-sub-menu__title > svg {
+  flex-shrink: 0;
+  margin-right: 14px;
+}
+html.jc-platform-mobile .el-dropdown-menu__item > i:not(.el-icon) { margin-right: 14px; }
+/* 子级菜单里的「文字 + 右侧说明/箭头」与图标对齐：箭头与文字之间也留出间距 */
+html.jc-platform-mobile .el-dropdown-menu__item .el-icon--right { margin-left: auto; margin-right: 0; }
 
 /* ========== 5. 终端悬浮快捷按钮 ==========
-   移动端渲染「AI Agent / 清屏 / 快捷设置」三个（精简模式换成清屏、全屏与重连
+   移动端渲染「中断 / AI Agent / 清屏 / 仪表盘 / 快捷设置」（精简模式换成清屏、全屏与重连
    由 CAP 能力开关在组件里去掉），因此这里只需补几处触摸端差异。 */
 /* 桌面端默认 40% 透明、悬停恢复 100%；触摸端没有 hover，会一直停在半透明状态 → 常亮 */
 html.jc-platform-mobile .qa-buttons { opacity: 1; }
 /* 提示气泡：移动端按钮组贴右下角，若仍按 left:0 左对齐，气泡会向右溢出屏幕被裁掉
    （「点击开启 AI Agent 模式」只露出前半句）→ 改为右对齐，气泡向左展开 */
 html.jc-platform-mobile .qa-tip { left: auto; right: 0; }
-/* 箭头仍要对准最左侧的 Agent 按钮中心：移动端按钮组 3 个（30*3 + 6*2 = 102px），
-   首按钮中心距右端 102 - 15 = 87px（桌面 4 个按钮由组件自身规则处理） */
-html.jc-platform-mobile .qa-tip .qa-tip-arrow { left: calc(100% - 87px); }
+/* 提示箭头仍对准 Agent 按钮中心。按钮组 5 个（30*5 + 6*4 = 174px），
+   Agent 是第二个按钮，中心距右端 174 - 51 = 123px。 */
+html.jc-platform-mobile .qa-tip .qa-tip-arrow { left: calc(100% - 123px); }
 /* 悬浮按钮上移：原来 bottom:12px 会压住面板左下角的系统状态条
    （状态条 bottom:4px、高约 15px，即占到约 19px）→ 抬到 26px 之上让开 */
 html.jc-platform-mobile .term-quick-actions { bottom: 26px; }
@@ -401,10 +433,12 @@ html.jc-platform-mobile .m-group__title {
 }
 html.jc-platform-mobile .m-cell {
   width: 100%;
-  height: 54px;
+  box-sizing: border-box;
+  min-height: 54px;
   display: flex;
   align-items: center;
-  gap: 12px;
+  /* 不用 flex gap：装置上的旧 WebView（Chrome 80，Android 9 等）不支持 flex gap，
+     icon 与文字会紧贴在一起。统一用 margin 控制列间距，新旧内核表现一致。 */
   padding: 0 14px;
   border: 0;
   background: transparent;
@@ -412,25 +446,29 @@ html.jc-platform-mobile .m-cell {
   font-size: 15px;
   text-align: left;
   cursor: pointer;
+  outline: none;
   -webkit-tap-highlight-color: transparent;
 }
 /* 分割线只在行之间（首行不画，避免卡片顶边多一条线） */
 html.jc-platform-mobile .m-cell + .m-cell { border-top: 1px solid var(--jc-border); }
-/* 首尾行跟随卡片圆角，点按高亮不会顶出方角 */
-html.jc-platform-mobile .m-cell:first-of-type { border-radius: 12px 12px 0 0; }
-html.jc-platform-mobile .m-cell:last-of-type { border-radius: 0 0 12px 12px; }
-html.jc-platform-mobile .m-cell:only-of-type { border-radius: 12px; }
+/* 首尾行跟随卡片圆角，点按高亮不会顶出方角。
+   卡片子元素结构固定为：标题(div.m-group__title) + 若干行(div.m-cell)，
+   不能用 :first-of-type（标题也是 div），用第 2 个孩子 / 最后一个孩子定位。 */
+html.jc-platform-mobile .m-group > .m-cell:nth-child(2) { border-radius: 12px 12px 0 0; }
+html.jc-platform-mobile .m-group > .m-cell:last-child { border-radius: 0 0 12px 12px; }
+html.jc-platform-mobile .m-group > .m-cell:nth-child(2):last-child { border-radius: 12px; }
 html.jc-platform-mobile .m-cell:active { background: var(--jc-bg-hover); }
-html.jc-platform-mobile .m-cell__icon { flex-shrink: 0; color: var(--jc-text-muted); font-size: 20px !important; }
+html.jc-platform-mobile .m-cell__icon { flex-shrink: 0; margin-right: 14px; color: var(--jc-text-muted); font-size: 20px !important; }
 html.jc-platform-mobile .m-cell__label { flex: 1; min-width: 0; }
-html.jc-platform-mobile .m-cell__value { font-size: 14px; color: var(--jc-text-muted); }
-html.jc-platform-mobile .m-cell__arrow { flex-shrink: 0; color: var(--jc-text-muted); opacity: 0.6; }
+html.jc-platform-mobile .m-cell__value { flex-shrink: 0; margin-left: 10px; font-size: 14px; color: var(--jc-text-muted); }
+html.jc-platform-mobile .m-cell__value--warn { color: var(--jc-danger); }
+html.jc-platform-mobile .m-cell__arrow { flex-shrink: 0; margin-left: 8px; color: var(--jc-text-muted); opacity: 0.6; }
+html.jc-platform-mobile .m-cell__switch { flex-shrink: 0; margin-left: 10px; }
 
 /* 账号卡片（独立圆角卡，与下方分组卡、底部按钮同宽） */
 html.jc-platform-mobile .m-profile__account {
   display: flex;
   align-items: center;
-  gap: 12px;
   padding: 16px 14px;
 }
 html.jc-platform-mobile .m-profile__avatar {
@@ -449,7 +487,7 @@ html.jc-platform-mobile .m-profile__avatar {
   cursor: pointer;
 }
 html.jc-platform-mobile .m-profile__avatar img { width: 100%; height: 100%; object-fit: cover; border-radius: 50%; }
-html.jc-platform-mobile .m-profile__ident { flex: 1; min-width: 0; }
+html.jc-platform-mobile .m-profile__ident { flex: 1; min-width: 0; margin-left: 12px; }
 html.jc-platform-mobile .m-profile__name {
   font-size: 16px;
   font-weight: 600;
@@ -461,6 +499,7 @@ html.jc-platform-mobile .m-profile__name {
 html.jc-platform-mobile .m-profile__meta { margin-top: 3px; font-size: 12px; color: var(--jc-text-muted); }
 html.jc-platform-mobile .m-profile__points {
   flex-shrink: 0;
+  margin-left: 8px;
   font-size: 12px;
   color: var(--jc-accent);
   border: 1px solid var(--jc-accent);
@@ -487,7 +526,6 @@ html.jc-platform-mobile .m-profile__error {
   padding: 8px 10px;
   display: flex;
   align-items: center;
-  gap: 8px;
   border-radius: 6px;
   background: rgba(127, 29, 29, 0.95);
   border: 1px solid rgba(248, 113, 113, 0.4);
@@ -497,6 +535,7 @@ html.jc-platform-mobile .m-profile__error {
 html.jc-platform-mobile .m-profile__error span { flex: 1; word-break: break-all; }
 html.jc-platform-mobile .m-profile__error-close {
   flex-shrink: 0;
+  margin-left: 8px;
   width: 20px;
   height: 20px;
   padding: 0;
@@ -527,24 +566,28 @@ html.jc-platform-mobile .jc-settings-dialog .el-form-item {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
-  min-height: 48px;
+  justify-content: space-between;
+  gap: 0;
+  min-height: 50px;
+  box-sizing: border-box;
+  padding: 8px 0;
   margin-bottom: 0;
 }
 html.jc-platform-mobile .jc-settings-dialog .el-form-item__label {
   width: auto !important;
   min-width: 0 !important;
-  /* EP 给 label 写死 height:32px + line-height:32px，字号一改文字就在盒内贴顶，
-     视觉上整行文字不居中 —— 高度放开自适应，自身行内居中 */
   height: auto !important;
-  min-height: 32px;
+  min-height: 28px;
+  margin-right: 14px !important;
+  padding-right: 0 !important;
   display: inline-flex;
   align-items: center;
   flex: 0 1 auto;
-  /* 标签不折行：一行放得下就一行；整个控件组放不下时由 content 换行 */
-  white-space: nowrap;
+  white-space: normal;
   text-align: left;
   line-height: 1.4;
+  font-size: 15px;
+  color: var(--jc-text-soft);
 }
 html.jc-platform-mobile .jc-settings-dialog .el-form-item__content {
   margin-left: 0 !important;
@@ -552,14 +595,41 @@ html.jc-platform-mobile .jc-settings-dialog .el-form-item__content {
   justify-content: flex-end;
   align-items: center;
   flex-wrap: wrap;
-  row-gap: 6px;
+  row-gap: 0;
+  column-gap: 0;
+  min-height: 34px;
+}
+/* Chrome 80 不支持 flex gap：内容区多个控件（如下拉+按钮、开关+辅助控件）用 margin 分隔 */
+html.jc-platform-mobile .jc-settings-dialog .el-form-item__content > * + * {
+  margin-left: 12px !important;
+}
+/* 纵向堆叠表单行（标签在上、选项区整行左对齐）：用于多选单选组 */
+html.jc-platform-mobile .jc-settings-dialog .el-form-item.stack-label {
+  flex-direction: column;
+  align-items: stretch;
+}
+html.jc-platform-mobile .jc-settings-dialog .el-form-item.stack-label .el-form-item__label {
+  width: 100% !important;
+  flex: 0 0 auto;
+  margin-right: 0 !important;
+  margin-bottom: 4px;
+  color: var(--jc-text);
+}
+html.jc-platform-mobile .jc-settings-dialog .el-form-item.stack-label .el-form-item__content {
+  width: 100%;
+  flex: 0 0 100%;
+  justify-content: flex-start;
 }
 /* 数据存储路径行：标签 + 输入框 + 打开按钮 一行排列 */
 html.jc-platform-mobile .jc-settings-dialog .dir-row {
   width: auto !important;
-  flex: 1 1 auto;
+  flex: 1 1 180px;
   min-width: 0;
+  gap: 0 !important;
+  align-items: center;
 }
+html.jc-platform-mobile .jc-settings-dialog .dir-row .el-input { flex: 1 1 auto; min-width: 0; }
+html.jc-platform-mobile .jc-settings-dialog .dir-row .el-button { margin-left: 10px !important; flex-shrink: 0; }
 /* 下拉选择：去掉内联固定宽(240px)，收缩后与标签同行 */
 html.jc-platform-mobile .jc-settings-dialog .el-select {
   width: auto !important;
@@ -600,32 +670,44 @@ html.jc-platform-mobile .jc-settings-dialog .el-radio-button__inner {
 html.jc-platform-mobile .jc-settings-dialog .el-radio-group {
   white-space: normal !important;
   flex-wrap: wrap;
-  row-gap: 6px;
+  row-gap: 0;
 }
 
 /* 操作按钮行（同步拉取/推送、导入/导出会话等）：
-   去掉图标缩窄按钮、并排一行；首按钮靠左与上方标签左对齐，
-   末按钮靠右与上方控件（开关等）右对齐 */
+   Chrome 80 不用 flex gap —— 相邻按钮用 margin-left 分隔，避免 margin-left:0 后两键贴死 */
 html.jc-platform-mobile .jc-settings-dialog .action-row {
   display: flex;
-  justify-content: space-between;
-  gap: 10px;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0;
 }
 html.jc-platform-mobile .jc-settings-dialog .action-row .el-button {
-  margin-left: 0;
-  flex: 0 1 auto;
+  margin-left: 0 !important;
+  flex: 0 0 auto;
   min-width: 0;
-  padding: 8px 10px;
-  font-size: 13px;
+  padding: 0 14px;
+  font-size: 14px;
+}
+html.jc-platform-mobile .jc-settings-dialog .action-row .el-button + .el-button {
+  margin-left: 10px !important;
 }
 html.jc-platform-mobile .jc-settings-dialog .action-row .el-button .el-icon { display: none; }
 
-/* 滑杆：去掉内联固定宽(340px)，优先与标签同行，放不下再折行占满 */
+/* 滑杆：去掉内联固定宽(340px)，轨道弹性伸缩，右侧数字框固定宽度不挤压轨道 */
 html.jc-platform-mobile .jc-settings-dialog .el-slider {
   width: auto !important;
-  flex: 1 1 auto;
-  min-width: 170px;
+  flex: 1 1 90px;
+  min-width: 90px;
   max-width: 100%;
+  display: flex;
+  align-items: center;
+}
+html.jc-platform-mobile .jc-settings-dialog .el-slider__runway { flex: 1 1 auto; margin-right: 0; }
+html.jc-platform-mobile .jc-settings-dialog .el-slider__input {
+  width: 136px !important;
+  flex-shrink: 0;
+  margin-left: 12px;
 }
 
 /* 固定宽控件（模板内联 width:240px / 260px 等）在窄屏自适应收缩 */
@@ -647,22 +729,22 @@ html.jc-platform-mobile .jc-settings-dialog .scope-box {
    实现：卡片背景画在 .section::before 上，顶部让出标题条的高度；
    标题条固定高度（标题都是短文案，安全），文字贴着卡片上缘。 */
 
-/* 段落容器：透明底，内边距给卡片内容留白（底部留白让卡片不贴内容） */
+/* 段落容器：透明底，内边距给卡片内容留白。
+   标题高 36px + 间距 8px = 44px，卡片 ::before 从 44px 开始铺，首内容紧贴 44px 顶边（无多余 margin），
+   底部由 section 的 10px padding-bottom 提供对称留白 —— 不再依赖任何 :has()。 */
 html.jc-platform-mobile .jc-settings-dialog .section {
   position: relative;
   background: transparent;
   margin-bottom: 20px;
   padding: 0 14px 10px;
 }
-/* 标题之后的内容统一与卡片上缘(46px)留出空隙，避免顶到卡片边 */
 html.jc-platform-mobile .jc-settings-dialog .section > :not(.section-title) {
-  margin-top: 8px;
+  margin-top: 0;
 }
-/* 卡片本体：从标题条下方铺到段落底部，圆角 */
 html.jc-platform-mobile .jc-settings-dialog .section::before {
   content: '';
   position: absolute;
-  top: 46px; /* = 标题条 40px + 间距 6px */
+  top: 44px;
   left: 0;
   right: 0;
   bottom: 0;
@@ -670,28 +752,30 @@ html.jc-platform-mobile .jc-settings-dialog .section::before {
   border-radius: 12px;
   z-index: 0;
 }
-/* 段落内的直接子元素都抬到卡片之上 */
 html.jc-platform-mobile .jc-settings-dialog .section > * { position: relative; z-index: 1; }
 
-/* 段落标题：加大字号、贴住卡片上缘（固定高度，保证 ::before 顶图对齐） */
 html.jc-platform-mobile .jc-settings-dialog .section-title {
-  height: 40px;
-  align-items: flex-end;
-  padding-bottom: 8px;
-  margin-bottom: 0;
+  height: 36px;
+  align-items: center;
+  padding-bottom: 0;
+  margin-bottom: 8px;
   font-size: 16px;
   white-space: nowrap;
 }
 
-/* 卡片内嵌的子卡片改用页面底色，与外层卡片形成层次 */
 html.jc-platform-mobile .jc-settings-dialog .section .anon-card,
 html.jc-platform-mobile .jc-settings-dialog .section .info-card,
-html.jc-platform-mobile .jc-settings-dialog .section .about-card,
 html.jc-platform-mobile .jc-settings-dialog .section .scope-box {
   background: var(--jc-bg);
 }
-/* 账户信息卡：移动端拍平内层容器（去背景/边框/内边距），行内容直接
-   落在段落卡片上，与其他设置行左右边缘对齐 */
+/* 关于页段落自身带 about-card 类：拍平它自己的边框/背景/24px 内边距，
+   避免卡片里再套一圈边框和额外缩进 */
+html.jc-platform-mobile .jc-settings-dialog .section.about-card {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  padding: 12px 14px 14px;
+}
 html.jc-platform-mobile .jc-settings-dialog .section .info-card {
   background: transparent;
   border: 0;
@@ -699,63 +783,239 @@ html.jc-platform-mobile .jc-settings-dialog .section .info-card {
   padding: 0;
 }
 html.jc-platform-mobile .jc-settings-dialog .section .info-card .info-row { padding: 12px 0; }
-html.jc-platform-mobile .jc-settings-dialog .section .info-card .info-row:first-child { padding-top: 12px; }
+html.jc-platform-mobile .jc-settings-dialog .section .info-card .info-row:first-child { padding-top: 10px; }
 html.jc-platform-mobile .jc-settings-dialog .section .info-card .info-row:last-child { padding-bottom: 4px; }
 
-/* 终端颜色等非表单段落：相邻设置块之间也补分割线 */
+html.jc-platform-mobile .jc-settings-dialog .section .anon-card {
+  border: 0;
+  border-radius: 10px;
+  padding: 14px;
+  margin-top: 4px !important;
+}
+
 html.jc-platform-mobile .jc-settings-dialog .section .color-field + .color-field {
   border-top: 1px solid var(--jc-border);
   padding-top: 12px;
+  margin-top: 10px;
 }
+html.jc-platform-mobile .jc-settings-dialog .color-field-label { margin-bottom: 8px; }
 
-/* 纯单选组（圆点 radio，非 radio-button）：固定两列网格，
-   每项等宽等高，圆点与文字垂直居中，行行对齐 */
-html.jc-platform-mobile .jc-settings-dialog .el-radio-group:has(.el-radio) {
+/* 圆点单选组（偏好设置 3 处 .radio-col）：flex 换行 + margin 分隔，
+   不依赖 grid 的 gap、不依赖 :has()。每项圆圈与文字 10px、项与项 24px、行与行 6px。 */
+html.jc-platform-mobile .jc-settings-dialog .el-radio-group.radio-col {
   width: 100%;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0;
 }
 html.jc-platform-mobile .jc-settings-dialog .el-radio-group .el-radio {
-  height: 32px;
-  margin-right: 0;
+  height: 36px;
+  margin-right: 24px !important;
+  margin-bottom: 4px;
   display: inline-flex;
   align-items: center;
+  --el-radio-input-height: 18px;
+  --el-radio-input-width: 18px;
 }
+html.jc-platform-mobile .jc-settings-dialog .el-radio-group .el-radio:last-child { margin-right: 0 !important; }
 html.jc-platform-mobile .jc-settings-dialog .el-radio-group .el-radio .el-radio__label {
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  padding-left: 10px !important;
+  font-size: 15px;
 }
 
-/* 「恢复默认 / 按钮行 / 语言单选组」这类单内容卡片：给足卡片高度，
-   标题以下的内容区垂直居中（auto 上下边距实现，!important 兜底通用 margin-top 规则） */
-html.jc-platform-mobile .jc-settings-dialog .section-reset,
-html.jc-platform-mobile .jc-settings-dialog .section:has(> .action-row),
-html.jc-platform-mobile .jc-settings-dialog .section:has(> .el-radio-group) {
-  display: flex;
-  flex-direction: column;
-  min-height: 116px;
+/* 直接挂在卡片下的分段按钮组（主题模式、语言等）：上下对称留白，按钮组整齐靠左 */
+html.jc-platform-mobile .jc-settings-dialog .section > .el-radio-group {
+  margin-top: 6px !important;
+  margin-bottom: 6px;
+  width: 100%;
+  max-width: 100%;
 }
+
+/* 卡片内统一控件尺寸基准：同一弹窗内输入框、下拉框、数字框、按钮、分段按钮统一 40px 高 */
+html.jc-platform-mobile .jc-settings-dialog .el-input__wrapper,
+html.jc-platform-mobile .jc-settings-dialog .el-select__wrapper {
+  height: 40px !important;
+  min-height: 40px !important;
+  box-sizing: border-box;
+}
+html.jc-platform-mobile .jc-settings-dialog .el-input-number,
+html.jc-platform-mobile .jc-settings-dialog .el-slider .el-input-number {
+  height: 40px !important;
+  min-height: 40px !important;
+  width: 136px !important;
+  max-width: 100%;
+  padding: 0 !important;
+  box-sizing: border-box;
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+html.jc-platform-mobile .jc-settings-dialog .el-input-number .el-input,
+html.jc-platform-mobile .jc-settings-dialog .el-input-number .el-input__wrapper {
+  width: 100% !important;
+  height: 40px !important;
+  min-height: 40px !important;
+  box-sizing: border-box;
+}
+html.jc-platform-mobile .jc-settings-dialog .el-input-number .el-input__wrapper {
+  padding-left: 36px !important;
+  padding-right: 36px !important;
+}
+html.jc-platform-mobile .jc-settings-dialog .el-input-number__decrease,
+html.jc-platform-mobile .jc-settings-dialog .el-input-number__increase {
+  width: 35px !important;
+  top: 1px !important;
+  bottom: 1px !important;
+  height: auto !important;
+  line-height: 1 !important;
+}
+html.jc-platform-mobile .jc-settings-dialog .el-input-number__decrease { left: 1px !important; right: auto !important; border-top-left-radius: 9px; border-bottom-left-radius: 9px; }
+html.jc-platform-mobile .jc-settings-dialog .el-input-number__increase { right: 1px !important; left: auto !important; border-top-right-radius: 9px; border-bottom-right-radius: 9px; }
+html.jc-platform-mobile .jc-settings-dialog .el-input-number .el-input__inner {
+  font-size: 15px !important;
+  line-height: 38px !important;
+  height: 38px !important;
+  text-align: center;
+}
+html.jc-platform-mobile .jc-settings-dialog .el-button {
+  height: 40px !important;
+  min-height: 40px !important;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+html.jc-platform-mobile .jc-settings-dialog .el-radio-button__inner {
+  height: 40px !important;
+  min-height: 40px !important;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 14px !important;
+  font-size: 14px !important;
+  line-height: 1 !important;
+}
+/* 分段按钮组本身不要留多余 flex gap，换行时相邻组间距由 margin 提供 */
+html.jc-platform-mobile .jc-settings-dialog .el-radio-group:not(.radio-col) .el-radio-button {
+  margin-bottom: 0;
+}
+
+/* 段落底部独立按钮 / 恢复默认按钮：与表单内按钮等高，不再依赖 :has() 分组 */
 html.jc-platform-mobile .jc-settings-dialog .section-reset > .el-button {
   align-self: flex-start;
-  margin-top: auto !important;
-  margin-bottom: auto !important;
+  margin-top: 6px !important;
+  margin-bottom: 6px !important;
+  height: 40px !important;
+}
+html.jc-platform-mobile .jc-settings-dialog .section-footer {
+  margin-top: 4px;
+  padding-top: 12px;
+  padding-bottom: 4px;
 }
 html.jc-platform-mobile .jc-settings-dialog .section > .action-row {
   align-items: center;
-  margin-top: auto !important;
-  margin-bottom: auto !important;
-}
-html.jc-platform-mobile .jc-settings-dialog .section > .el-radio-group {
-  margin-top: auto !important;
-  margin-bottom: auto !important;
+  margin-top: 6px !important;
+  margin-bottom: 4px;
 }
 
-/* 关于页 descriptions：加宽第一列（标签列），「软件版本/官方网站/使用文档」不再折行 */
-html.jc-platform-mobile .jc-settings-dialog .el-descriptions__label {
-  min-width: 96px;
+/* ===== 各叶子页非表单组件：清掉 flex/grid gap，统一用 margin 兜底 ===== */
+/* 外观：主题强调色色板与「随机切换」按钮 —— 色块 28×28 等大，间距 10px，换行也有行距 */
+html.jc-platform-mobile .jc-settings-dialog .accent-row {
+  gap: 0;
+  align-items: center;
 }
+html.jc-platform-mobile .jc-settings-dialog .accent-chip {
+  width: 28px !important;
+  height: 28px !important;
+  flex-shrink: 0;
+  box-sizing: border-box;
+  margin: 3px 12px 3px 0 !important;
+}
+html.jc-platform-mobile .jc-settings-dialog .accent-row .el-button {
+  height: 32px !important;
+  min-height: 32px !important;
+  margin: 3px 0 3px 0 !important;
+  padding: 0 14px !important;
+}
+/* 终端颜色：自定义按钮里色块与文字、以及弹层里色块/选择器间距 */
+html.jc-platform-mobile .jc-settings-dialog .custom-color-btn {
+  gap: 0;
+  height: 28px !important;
+  margin: 3px 12px 3px 0;
+}
+html.jc-platform-mobile .jc-settings-dialog .custom-color-swatch { margin-right: 8px; flex-shrink: 0; }
+html.jc-platform-mobile .custom-color-pop { gap: 0; }
+html.jc-platform-mobile .custom-color-pop > * + * { margin-left: 10px; }
+
+/* 安全页：密码保护范围行（el-checkbox 只渲染方框时，用 10px 右边距与说明文字分隔） */
+html.jc-platform-mobile .jc-settings-dialog .scope-box {
+  gap: 0 !important;
+  padding: 10px 12px !important;
+}
+html.jc-platform-mobile .jc-settings-dialog .scope-row {
+  gap: 0;
+  min-height: 32px;
+  margin-bottom: 6px;
+}
+html.jc-platform-mobile .jc-settings-dialog .scope-row .el-checkbox {
+  margin: 0 10px 0 0 !important;
+  padding: 0 !important;
+  height: 24px;
+  flex-shrink: 0;
+}
+html.jc-platform-mobile .jc-settings-dialog .scope-row .el-checkbox__label { display: none; }
+html.jc-platform-mobile .jc-settings-dialog .scope-label { font-size: 14px; line-height: 1.4; }
+
+/* 安全页：生物识别「验证方式」（开关 + 文字，两个一组） */
+html.jc-platform-mobile .jc-settings-dialog .bio-methods { gap: 0; flex-wrap: wrap; }
+html.jc-platform-mobile .jc-settings-dialog .bio-method { gap: 0; margin-right: 24px; margin-bottom: 6px; }
+html.jc-platform-mobile .jc-settings-dialog .bio-method > span:last-child { margin-left: 10px; font-size: 14px; }
+html.jc-platform-mobile .jc-settings-dialog .el-form-item__content > .bio-hint { margin-left: 0 !important; margin-top: 4px; flex: 0 0 100%; }
+
+/* 账户页：协议勾选框与文字、链接之间距 */
+html.jc-platform-mobile .jc-settings-dialog .pc-consent {
+  gap: 0;
+  align-items: flex-start;
+  margin-top: 10px;
+  font-size: 14px;
+  line-height: 1.6;
+}
+html.jc-platform-mobile .jc-settings-dialog .pc-consent__cb {
+  flex: 0 0 auto;
+  width: 18px;
+  height: 18px;
+  margin-top: 3px;
+  margin-right: 10px;
+}
+html.jc-platform-mobile .jc-settings-dialog .pc-consent__link { margin: 0 3px; }
+
+/* 账户信息行与右侧操作按钮、同步状态列表 */
+html.jc-platform-mobile .jc-settings-dialog .info-row { gap: 0; }
+html.jc-platform-mobile .jc-settings-dialog .info-row-actions { gap: 0; }
+html.jc-platform-mobile .jc-settings-dialog .info-row-actions > * + * { margin-left: 10px; }
+html.jc-platform-mobile .jc-settings-dialog .sync-status { gap: 0; }
+html.jc-platform-mobile .jc-settings-dialog .sync-status > * + * { margin-top: 4px; }
+
+/* 关于页 descriptions：URL 可折行不挤复制按钮，复制按钮统一紧凑高度并与链接留 10px */
+html.jc-platform-mobile .jc-settings-dialog .el-descriptions__body .el-descriptions__cell { padding: 12px 10px; }
+html.jc-platform-mobile .jc-settings-dialog .el-descriptions__body .link {
+  display: inline-block;
+  max-width: 100%;
+  word-break: break-all;
+  line-height: 1.4;
+  margin-right: 10px;
+  vertical-align: middle;
+}
+html.jc-platform-mobile .jc-settings-dialog .el-descriptions__body .el-button {
+  height: 32px !important;
+  min-height: 32px !important;
+  vertical-align: middle;
+}
+html.jc-platform-mobile .jc-settings-dialog .el-descriptions__label { min-width: 84px !important; }
+html.jc-platform-mobile .jc-settings-dialog .about-logo { width: 56px; height: 56px; }
+html.jc-platform-mobile .jc-settings-dialog .about-name { margin-top: 8px; }
 
 /* ========== 9.5 移动端设置分级导航：进入/返回滑动 ========== */
 /* 内容面板绝对定位填满内容区，过渡期间新旧两页重叠（旧页向左退出、新页从右进入） */
@@ -1170,13 +1430,19 @@ html.jc-platform-mobile .el-message-box {
    （!important 覆盖 FloatField 的 scoped 36px 与 EP 的 size="small" 高度） */
 html.jc-platform-mobile .el-input__wrapper,
 html.jc-platform-mobile .el-select__wrapper,
-html.jc-platform-mobile .el-input-number,
 html.jc-platform-mobile .el-textarea__inner {
   height: var(--m-ctl-h) !important;
   min-height: var(--m-ctl-h) !important;
   border-radius: var(--m-ctl-radius) !important;
   padding-left: 12px;
   padding-right: 12px;
+}
+/* 数字输入框外层是绝对定位加减按钮的容器，绝不能加左右 padding（否则加减框与输入框错位分离） */
+html.jc-platform-mobile .el-input-number {
+  height: var(--m-ctl-h) !important;
+  min-height: var(--m-ctl-h) !important;
+  border-radius: var(--m-ctl-radius) !important;
+  padding: 0 !important;
 }
 html.jc-platform-mobile .el-textarea__inner {
   /* 文本域是多行控件：只统一内边距与圆角，不锁死高度 */
@@ -1381,22 +1647,40 @@ html.jc-platform-mobile .terminal-tabbar .suck-light--left .suck-light__glow {
   0%, 100% { opacity: .75; }
   50% { opacity: 1; }
 }
-/* 全局提示消息（ElMessage）：默认 top 20px 会贴住状态栏，整体下移到状态栏之下。
-   用 margin-top 平移：多条消息各自的内联 top 仍生效，堆叠与进出场动画都不受影响。
-   深色壁纸下默认样式不明显：加投影描边提升层次，文字放大加粗并提亮 */
+/* 全局提示消息（ElMessage）：
+   ① 顶部下移让开状态栏；
+   ② 旧 WebView（Chrome 80 / Android 9）不支持 flex gap，图标用 margin 分隔；
+   ③ 高对比方案：不跟随主题色 / 强调色 / 浅色深色模式，统一使用不透明近黑底 + 纯白文字。
+      白字对 #15181d 对比度约 17:1，无论用户选哪种主题色都清晰；消息类型只体现在图标颜色上。 */
 html.jc-platform-mobile .el-message {
   margin-top: 56px !important;
+  gap: 0;
   padding: 12px 18px;
-  box-shadow: 0 6px 20px rgba(0, 0, 0, .45);
-  border: 1px solid rgba(255, 255, 255, .14);
+  border-radius: 12px;
+  background-color: #15181d !important;
+  border: 1px solid rgba(255, 255, 255, .18) !important;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .38);
+  max-width: calc(100vw - 24px);
 }
+html.jc-platform-mobile .el-message .el-message__icon {
+  margin-right: 10px;
+  font-size: 18px;
+  color: #93c5fd;
+}
+html.jc-platform-mobile .el-message--success .el-message__icon { color: #5be49b; }
+html.jc-platform-mobile .el-message--warning .el-message__icon { color: #ffd666; }
+html.jc-platform-mobile .el-message--error .el-message__icon { color: #ff9a9a; }
+html.jc-platform-mobile .el-message--info .el-message__icon { color: #93c5fd; }
 html.jc-platform-mobile .el-message .el-message__content {
   font-size: 15px;
   font-weight: 600;
-  /* 偏绿的青草青绿色，避免看起来偏蓝；深色投影保证浅色/深色壁纸上都清晰 */
-  color: #35d99a;
-  text-shadow: 0 1px 4px rgba(0, 0, 0, .9), 0 0 10px rgba(0, 0, 0, .65);
+  line-height: 1.45;
+  color: #ffffff !important;
+  overflow-wrap: break-word;
+  word-break: break-word;
+  text-shadow: none;
 }
+html.jc-platform-mobile .el-message .el-message__closeBtn { color: rgba(255, 255, 255, .78); }
 
 /* ========== 19. 移动端仪表盘与 SFTP 细节 ========== */
 /* ---- 19.1 仪表盘（DeviceInfoPanel）：字号放大 ---- */
@@ -1546,13 +1830,15 @@ html.jc-platform-mobile .host-list-panel .context-menu-menu {
   box-shadow: 0 10px 28px rgba(0, 0, 0, .45);
 }
 html.jc-platform-mobile .host-list-panel .context-menu-menu .menu-item {
-  gap: 10px;
+  gap: 0;
   padding: 12px 16px !important;
   font-size: 16px !important;
   line-height: 1.3;
 }
-/* 菜单项图标跟着放大（Element 图标默认随字号） */
+/* 菜单项图标跟着放大（Element 图标默认随字号）；图标与文字间距走 margin（兼容 Chrome 80） */
 html.jc-platform-mobile .host-list-panel .context-menu-menu .menu-item .el-icon {
+  flex-shrink: 0;
+  margin-right: 14px;
   font-size: 17px;
 }
 html.jc-platform-mobile .host-list-panel .context-menu-menu .menu-divider {
@@ -2443,6 +2729,7 @@ html.jc-platform-mobile .jc-splash__hint {
 /* ===== 25. 扫码登录电脑（手机相机扫码） ===== */
 html.jc-platform-mobile .m-profile__qr {
   flex-shrink: 0;
+  margin-left: 8px;
   width: 34px; height: 34px;
   display: flex; align-items: center; justify-content: center;
   border: 1px solid var(--jc-border);

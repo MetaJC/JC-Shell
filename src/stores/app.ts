@@ -20,7 +20,7 @@ import { notifyPrefsChanged, onPrefsChanged } from '@/utils/crossWindow'
 export type ThemeMode = 'light' | 'dark' | 'eye-care' | 'system'
 export type SettingsTab =
   | 'account'
-  | 'data' | 'general' | 'terminal' | 'host' | 'shortcut'
+  | 'data' | 'general' | 'notification' | 'terminal' | 'host' | 'shortcut'
   | 'appearance' | 'language'
   | 'security' | 'beta' | 'about'
 

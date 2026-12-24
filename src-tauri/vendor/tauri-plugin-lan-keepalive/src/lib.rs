@@ -210,30 +210,32 @@ impl<R: Runtime> LanKeepAlive<R> {
     }
 
     /// 通过 MediaStore 保存到系统相册，返回 content:// URI
-    pub fn save_to_gallery(&self, path: String, name: String, mime: String) -> crate::Result<String> {
+    pub async fn save_to_gallery(&self, path: String, name: String, mime: String) -> crate::Result<String> {
         #[derive(serde::Deserialize)]
         struct Saved { path: String }
         let r: Saved = self
             .0
-            .run_mobile_plugin(
+            .run_mobile_plugin_async(
                 "save_to_gallery",
                 serde_json::json!({ "path": path, "name": name, "mime": mime }),
             )
+            .await
             .map_err(Error::PluginInvoke)?;
         Ok(r.path)
     }
 
     /// 写入公共 Download/JC Shell 目录（系统文件管理器可见），返回 content:// 或 file:// URI
     #[cfg(target_os = "android")]
-    pub fn save_to_downloads(&self, path: String, name: String, mime: String) -> crate::Result<String> {
+    pub async fn save_to_downloads(&self, path: String, name: String, mime: String) -> crate::Result<String> {
         #[derive(serde::Deserialize)]
         struct Saved { path: String }
         let r: Saved = self
             .0
-            .run_mobile_plugin(
+            .run_mobile_plugin_async(
                 "save_to_downloads",
                 serde_json::json!({ "path": path, "name": name, "mime": mime }),
             )
+            .await
             .map_err(Error::PluginInvoke)?;
         Ok(r.path)
     }
@@ -367,6 +369,44 @@ impl<R: Runtime> LanKeepAlive<R> {
         self.0
             .run_mobile_plugin_async("request_background", ())
             .await.map_err(Error::PluginInvoke)
+    }
+
+    #[cfg(target_os = "android")]
+    pub async fn set_keepalive_config(&self, bg_enabled: bool) -> crate::Result<()> {
+        self.0
+            .run_mobile_plugin_async(
+                "set_keepalive_config",
+                serde_json::json!({ "bgEnabled": bg_enabled }),
+            )
+            .await
+            .map(|_: serde_json::Value| ())
+            .map_err(Error::PluginInvoke)
+    }
+
+    /// 后台离线接收菜单用：查询系统侧真实状态（通知授权 / 电池优化白名单 / 保活服务是否在跑）
+    #[cfg(target_os = "android")]
+    pub fn background_status(&self) -> crate::Result<serde_json::Value> {
+        self.0
+            .run_mobile_plugin("background_status", ())
+            .map_err(Error::PluginInvoke)
+    }
+
+    /// 申请电池优化白名单：优先弹系统授权弹窗，不支持时原生回退到系统设置页
+    #[cfg(target_os = "android")]
+    pub async fn request_battery_exemption(&self) -> crate::Result<serde_json::Value> {
+        self.0
+            .run_mobile_plugin_async("request_battery_exemption", ())
+            .await
+            .map_err(Error::PluginInvoke)
+    }
+
+    #[cfg(target_os = "android")]
+    pub async fn open_autostart_settings(&self) -> crate::Result<()> {
+        self.0
+            .run_mobile_plugin_async::<serde_json::Value>("open_autostart_settings", ())
+            .await
+            .map(|_| ())
+            .map_err(Error::PluginInvoke)
     }
 
     /// 按需请求 Android 运行时权限（gallery / camera / notifications）

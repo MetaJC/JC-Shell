@@ -20,17 +20,14 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 
 /**
- * 局域网互传前台服务：
- *  - 常驻通知让系统把它当作「用户主动发起的持续任务」，显著降低被杀概率；
- *  - WifiManager.WifiLock 阻止 WiFi 进入休眠（UDP 广播/HTTP 收发需要）；
- *  - PowerManager.WakeLock(partial) 保持 CPU 运行，保证大文件后台续传不被 Doze 冻结；
- *  - Rust 主进程存活时由 Rust 监听 47778；进程被回收后由 LanNativeReceiver
- *    独立监听 47779，继续收消息/文件、落共享 DB 并弹系统通知。
+ * 局域网互传前台服务（运行于独立进程 :lankeepalive）：
+ *  - 与主进程（WebView / Rust HTTP）隔离，主进程被系统回收或崩溃不会带走离线接收器；
+ *  - 常驻通知 + WifiLock + MulticastLock + 带超时的 Partial WakeLock，保证后台网络与心跳；
+ *  - 原生接收器持续监听固定端口 47779，写共享 SQLite 并在界面非前台时弹横幅通知；
+ *  - 前台服务常驻期间绝不因切回前台而反复停止，只有用户明确关闭后台保活才停止。
  */
 class LanKeepaliveService : Service() {
     companion object {
-        // 通知渠道 ID 自旧版 jc_lan_keepalive 迁移而来：渠道重要性一旦创建就被系统保留，
-        // 改代码无法覆盖存量用户，故换新 ID 重建为 MIN 级别（静默折叠，不响铃/不弹横幅）。
         private const val CHANNEL_ID = "jc_lan_keepalive_bg"
         private const val LEGACY_CHANNEL_ID = "jc_lan_keepalive"
         private const val NOTIFICATION_ID = 0x4C41 // 'LA'
@@ -44,7 +41,7 @@ class LanKeepaliveService : Service() {
         private const val PREFS = "jc_lan_keepalive"
         private const val KEY_SHARED_DIR = "shared_dir"
         private const val KEY_HTTP_PORT = "http_port"
-        private const val DEFAULT_NATIVE_PORT = 47779
+        const val DEFAULT_NATIVE_PORT = 47779
 
         @Volatile
         var running: Boolean = false
@@ -54,38 +51,48 @@ class LanKeepaliveService : Service() {
         var appRunning: Boolean = false
             private set
 
+        private var receiver: LanNativeReceiver? = null
+
         fun setAppRunning(value: Boolean) {
             appRunning = value
             receiver?.updateAppRunning(value)
         }
-
-        private var receiver: LanNativeReceiver? = null
     }
 
     private var wifiLock: WifiManager.WifiLock? = null
     private var multicastLock: WifiManager.MulticastLock? = null
     private var wakeLock: PowerManager.WakeLock? = null
-    /** 服务本次启动时间：前后台快速切换时给 FGS 一个最短存活窗口，避免契约超时杀进程 */
     private var startedAt = 0L
     private val handler = Handler(Looper.getMainLooper())
-    // 带超时的 WakeLock 每 5 分钟续期一次，避免长时间后台传输时锁过期被 Doze 冻结
+
     private val renewTask = object : Runnable {
         override fun run() {
             acquireLocks()
             handler.postDelayed(this, 5 * 60 * 1000L)
         }
     }
-    // 延迟停止：原生接收器最近仍在收文件时不能立刻停（PC 可能正往 47779 推分片），
-    // 每 3 秒复查一次，直到 HTTP 静默后才真正停止
+
+    // 跨进程同步界面前台标记；原生接收器也自行读取该标记用于心跳 app_running。
+    private val stateSyncTask = object : Runnable {
+        override fun run() {
+            val fg = LanUiState.isForeground(applicationContext)
+            appRunning = fg
+            receiver?.updateAppRunning(fg)
+            handler.postDelayed(this, 3000)
+        }
+    }
+
     private val stopTask = object : Runnable {
         override fun run() {
             if (receiver?.recentlyActive() == true) {
                 handler.postDelayed(this, 3000)
                 return
             }
+            releaseLocks()
             try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) { }
             receiver?.stop()
             receiver = null
+            running = false
             stopSelf()
         }
     }
@@ -96,92 +103,91 @@ class LanKeepaliveService : Service() {
         super.onCreate()
         createChannel()
         LanNotifications.ensureChannel(this)
+        startedAt = SystemClock.elapsedRealtime()
+        // 先在 onCreate 履行 startForeground 契约：系统 START_STICKY 拉起时即便后续 onStartCommand 稍慢，
+        // 也不会触发 ForegroundServiceDidNotStartInTimeException 杀掉 :lankeepalive 进程。
+        startForegroundCompat("本地互传运行中", "正在后台保持局域网连接，可继续传输文件")
+        acquireLocks()
+        handler.postDelayed(renewTask, 5 * 60 * 1000L)
+        handler.post(stateSyncTask)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                // STOP 也经 startForegroundService 投递：必须先履行 startForeground 契约再停，
-                // 否则 Android 12+ 抛 ForegroundServiceDidNotStartInTimeException 杀掉整个应用
-                //（表现为应用间歇性退回桌面）。
-                try {
-                    startForeground(NOTIFICATION_ID, buildNotification("本地互传运行中", "正在停止后台服务"))
-                } catch (_: Exception) { }
+                startForegroundCompat("本地互传运行中", "正在停止后台服务")
                 handler.removeCallbacks(stopTask)
-                // 若 START/STOP 在极短时间内成对到达，立即停会触发部分 ROM 的
-                // FGS 契约超时（表现为自动退回桌面）。至少保留 10 秒存活窗口。
-                val minAliveMs = 10_000L
-                val elapsed = if (startedAt == 0L) minAliveMs else SystemClock.elapsedRealtime() - startedAt
-                handler.postDelayed(stopTask, (minAliveMs - elapsed).coerceAtLeast(0))
+                val elapsed = if (startedAt == 0L) 10_000L else SystemClock.elapsedRealtime() - startedAt
+                handler.postDelayed(stopTask, (10_000L - elapsed).coerceAtLeast(0))
                 return START_NOT_STICKY
             }
             else -> {
                 handler.removeCallbacks(stopTask)
-                startedAt = SystemClock.elapsedRealtime()
                 val title = intent?.getStringExtra(EXTRA_TITLE) ?: "本地互传运行中"
                 val body = intent?.getStringExtra(EXTRA_BODY) ?: "正在后台保持局域网连接，可传输文件"
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                        startForeground(
-                            NOTIFICATION_ID, buildNotification(title, body),
-                            android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-                        )
-                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        startForeground(
-                            NOTIFICATION_ID, buildNotification(title, body),
-                            android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                        )
-                    } else {
-                        startForeground(NOTIFICATION_ID, buildNotification(title, body))
-                    }
-                } catch (e: Exception) {
-                    // startForeground 失败（个别 ROM 限制）必须立刻 stopSelf：
-                    // 继续存活会触发系统 5 秒契约超时 → 整个应用进程被杀。
-                    Log.w("LanKeepalive", "startForeground 失败，立即停止服务: ${e.message}")
-                    stopSelf()
+                if (!startForegroundCompat(title, body)) {
                     return START_NOT_STICKY
                 }
                 acquireLocks()
-                handler.removeCallbacks(renewTask)
-                handler.postDelayed(renewTask, 5 * 60 * 1000L)
-
                 val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
                 val sharedDir = intent?.getStringExtra(EXTRA_SHARED_DIR)
+                    ?.takeIf { it.isNotBlank() }
                     ?: prefs.getString(KEY_SHARED_DIR, "").orEmpty()
+                        .ifBlank { LanUiState.sharedDir(this) }
                 val httpPort = intent?.getIntExtra(EXTRA_HTTP_PORT, 0)
                     ?.takeIf { it > 0 }
                     ?: prefs.getInt(KEY_HTTP_PORT, DEFAULT_NATIVE_PORT)
-                if (sharedDir.isNotBlank() && httpPort > 0) {
-                    prefs.edit().putString(KEY_SHARED_DIR, sharedDir).putInt(KEY_HTTP_PORT, httpPort).apply()
-                    if (receiver == null) {
-                        receiver = LanNativeReceiver(this, sharedDir, httpPort).also { native ->
-                            native.updateAppRunning(appRunning)
-                            native.start()
-                        }
-                    } else {
-                        receiver?.updateAppRunning(appRunning)
+                prefs.edit()
+                    .putString(KEY_SHARED_DIR, sharedDir)
+                    .putInt(KEY_HTTP_PORT, httpPort)
+                    .apply()
+
+                val fg = LanUiState.isForeground(this)
+                appRunning = fg
+                if (receiver == null) {
+                    receiver = LanNativeReceiver(this, sharedDir, httpPort).also { native ->
+                        native.updateAppRunning(fg)
+                        native.start()
                     }
-                }
-                if (intent?.hasExtra(EXTRA_APP_RUNNING) == true) {
-                    setAppRunning(intent.getBooleanExtra(EXTRA_APP_RUNNING, false))
+                } else {
+                    receiver?.updateAppRunning(fg)
                 }
                 running = true
+                return START_STICKY
             }
         }
-        // 被系统杀死后自动重启。重启时 intent 通常为 null，原生接收器从 SharedPreferences 恢复。
-        return START_STICKY
+    }
+
+    private fun startForegroundCompat(title: String, body: String): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIFICATION_ID, buildNotification(title, body),
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+                )
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID, buildNotification(title, body),
+                    android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, buildNotification(title, body))
+            }
+            true
+        } catch (e: Exception) {
+            Log.w("LanKeepalive", "startForeground 失败: ${e.message}")
+            false
+        }
     }
 
     private fun createChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java) ?: return
-            // 清理旧版 LOW 级别渠道（已无代码引用，避免在通知设置里留下死渠道）
             nm.deleteNotificationChannel(LEGACY_CHANNEL_ID)
             if (nm.getNotificationChannel(CHANNEL_ID) == null) {
                 val channel = NotificationChannel(
                     CHANNEL_ID,
                     "局域网互传",
-                    // MIN：不响铃、不弹横幅、不在状态栏常驻图标，折叠进静默/低优先级分组
                     NotificationManager.IMPORTANCE_MIN
                 ).apply { description = "保持局域网互传后台运行" }
                 nm.createNotificationChannel(channel)
@@ -201,7 +207,6 @@ class LanKeepaliveService : Service() {
             .setSmallIcon(android.R.drawable.stat_sys_upload)
             .setContentTitle(title)
             .setContentText(body)
-            // 允许用户在通知栏手动划掉；服务仍在运行，但不再强制常驻打扰。
             .setOngoing(false)
             .setPriority(NotificationCompat.PRIORITY_MIN)
             .setCategory(Notification.CATEGORY_SERVICE)
@@ -218,7 +223,6 @@ class LanKeepaliveService : Service() {
                 }
             }
             wifiLock?.takeIf { !it.isHeld }?.acquire()
-            // 部分机型 WiFi 驱动默认过滤广播/组播包，不持 MulticastLock 会收不到对端心跳
             if (multicastLock == null) {
                 multicastLock = wifiManager?.createMulticastLock("jc-lan-discovery")?.apply {
                     setReferenceCounted(false)
@@ -234,7 +238,6 @@ class LanKeepaliveService : Service() {
                     setReferenceCounted(false)
                 }
             }
-            // 带超时持有 + renewTask 周期续期：既不无限锁 CPU，也不会在 10 分钟后静默过期
             wakeLock?.acquire(10 * 60 * 1000L)
         } catch (_: Exception) { }
     }
@@ -251,6 +254,7 @@ class LanKeepaliveService : Service() {
     override fun onDestroy() {
         handler.removeCallbacks(renewTask)
         handler.removeCallbacks(stopTask)
+        handler.removeCallbacks(stateSyncTask)
         receiver?.stop()
         receiver = null
         releaseLocks()

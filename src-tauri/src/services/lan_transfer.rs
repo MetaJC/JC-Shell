@@ -31,6 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -90,8 +91,51 @@ fn peer_device_ttl_millis(platform: &str) -> u64 {
 /// 分片大小：配合 keep-alive，单连接连续发送；2MB 可显著降低高 RTT WiFi 下的往返开销。
 /// v2/v3 接收端都按 offset/append 处理字节流，改变块大小不影响协议兼容性。
 const CHUNK_SIZE: usize = 2 * 1024 * 1024;
+const MAX_HTTP_BODY_SIZE: usize = CHUNK_SIZE;
+const MAX_HTTP_CONNECTIONS: usize = 16;
+const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 /// 传输记录保留上限
 const MAX_TRANSFERS: usize = 100;
+
+fn supports_mobile_pull(platform: &str, advertised: bool) -> bool {
+    advertised && (platform.eq_ignore_ascii_case("android") || platform.eq_ignore_ascii_case("harmonyos"))
+}
+
+fn supports_heartbeat_version(version: u8) -> bool {
+    matches!(version, 1 | 2 | 3 | 4 | 5)
+}
+
+fn is_safe_transfer_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
+
+fn chunk_fits_transfer(size: u64, received: u64, offset: u64, len: usize, resumable: bool) -> bool {
+    if resumable && offset > received {
+        return false;
+    }
+    let start = if resumable { offset } else { received };
+    let Some(end) = start.checked_add(len as u64) else {
+        return false;
+    };
+    end <= size && (!resumable || offset == received || end == received)
+}
+
+fn resumable_offer_offset(version: u8, requested: u64, size: u64, part_len: Option<u64>) -> u64 {
+    if version < 3 || requested == 0 {
+        return 0;
+    }
+    part_len
+        .filter(|len| *len >= requested && *len <= size)
+        .unwrap_or(0)
+}
+
+fn received_file_is_complete(expected: u64, received: u64, actual: u64) -> bool {
+    received == expected && actual == expected
+}
 
 /// 传输测速埋点（仅用于日志定位瓶颈，不参与协议与持久化）。
 /// `disk`：发送端为读盘耗时，接收端为写盘耗时；`net`：网络往返耗时。
@@ -180,6 +224,7 @@ pub extern "system" fn Java_app_tauri_lankeepalive_LanKeepalivePlugin_setRustApp
     foreground: jni::sys::jint,
 ) {
     ANDROID_APP_FOREGROUND.store(foreground != 0, Ordering::SeqCst);
+    ANDROID_APP_RUNNING.store(foreground != 0, Ordering::SeqCst);
     if let Some(service) = LAN_SERVICE.get() {
         service.evaluate_keepalive();
     }
@@ -482,24 +527,54 @@ pub(crate) fn safe_file_name(name: &str) -> String {
     trimmed.chars().take(180).collect()
 }
 
-/// 接收端落盘文件名：保留原名，重名时只追加 (1)/(2)……，不加哈希和时间戳。
-fn unique_incoming_path(dir: &std::path::Path, desired: &str) -> std::path::PathBuf {
-    let candidate = dir.join(desired);
-    if !candidate.exists() {
-        return candidate;
-    }
+/// Atomically install a completed file without replacing an existing path.
+fn commit_incoming_file(temp: &std::path::Path, dir: &std::path::Path, desired: &str) -> std::io::Result<std::path::PathBuf> {
     let (stem, ext) = match desired.rfind('.') {
         Some(i) if i > 0 => (&desired[..i], &desired[i..]),
         _ => (desired, ""),
     };
-    for n in 1..10_000u32 {
-        let name = format!("{stem}({n}){ext}");
-        let path = dir.join(&name);
-        if !path.exists() {
-            return path;
+    for n in 0..10_000u32 {
+        let name = if n == 0 {
+            desired.to_string()
+        } else {
+            format!("{stem}({n}){ext}")
+        };
+        let candidate = dir.join(name);
+        match std::fs::hard_link(temp, &candidate) {
+            Ok(()) => {
+                let _ = std::fs::remove_file(temp);
+                return Ok(candidate);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                let mut output = match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&candidate)
+                {
+                    Ok(file) => file,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                };
+                let copy_result = (|| {
+                    let mut input = std::fs::File::open(temp)?;
+                    std::io::copy(&mut input, &mut output)?;
+                    output.sync_all()
+                })();
+                drop(output);
+                if let Err(e) = copy_result {
+                    let _ = std::fs::remove_file(&candidate);
+                    return Err(e);
+                }
+                let _ = std::fs::remove_file(temp);
+                return Ok(candidate);
+            }
         }
     }
-    dir.join(format!("{stem}({}){ext}", now_millis()))
+    let candidate = dir.join(format!("{stem}({}){ext}", now_millis()));
+    std::fs::hard_link(temp, &candidate)?;
+    let _ = std::fs::remove_file(temp);
+    Ok(candidate)
 }
 
 /// 发现的局域网络设备
@@ -680,7 +755,14 @@ fn offer_version_default() -> u8 {
 struct OfferAck {
     ok: bool,
     #[serde(default)]
-    resume_from: u64,
+    resume_from: Option<u64>,
+    /// 双方都支持时，使用带 Content-Length 的有序连续上传。
+    #[serde(default)]
+    stream: bool,
+}
+
+fn resolve_offer_offset(acknowledged: Option<u64>, size: u64) -> u64 {
+    acknowledged.filter(|offset| *offset <= size).unwrap_or(0)
 }
 
 /// 文本消息载荷（微信式：除了文件，也支持发文本）
@@ -743,6 +825,7 @@ pub(crate) fn local_ip_in_subnet_of(target: &str) -> Option<Ipv4Addr> {
 fn direct_client_for(target_ip: &str) -> reqwest::Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .no_proxy()
+        .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(5));
     if let Some(src) = local_ip_in_subnet_of(target_ip) {
         builder = builder.local_address(std::net::IpAddr::V4(src));
@@ -754,6 +837,7 @@ fn direct_client_for(target_ip: &str) -> reqwest::Result<reqwest::Client> {
 fn direct_client() -> reqwest::Result<reqwest::Client> {
     reqwest::Client::builder()
         .no_proxy()
+        .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(5))
         .build()
 }
@@ -817,7 +901,8 @@ impl LanEventSink for TauriEventSink {
     }
     #[cfg(not(mobile))]
     fn notify(&self, title: String, body: String, deep_link: String) {
-        if !cfg!(windows) || !crate::is_lan_host_mode() { return; }
+        // Windows 统一写入共享通知队列，由用户会话常驻通知器弹系统 Toast。
+        if !cfg!(windows) { return; }
         let Some(pool) = self.db_pool() else { return };
         let session_key = deep_link
             .split("open=")
@@ -837,7 +922,7 @@ impl LanEventSink for TauriEventSink {
         });
     }
     #[cfg(not(mobile))]
-    fn queues_text_notifications(&self) -> bool { cfg!(windows) && crate::is_lan_host_mode() }
+    fn queues_text_notifications(&self) -> bool { cfg!(windows) }
     #[cfg(target_os = "android")]
     fn app_running(&self) -> bool { ANDROID_APP_RUNNING.load(Ordering::SeqCst) }
     #[cfg(not(target_os = "android"))]
@@ -879,12 +964,23 @@ struct LanInner {
     http_port: Mutex<u16>,
     pending_pulls: Mutex<HashMap<String, pull::PendingFile>>,
     start_lock: tokio::sync::Mutex<()>,
+    transfer_write_locks: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    #[cfg(test)]
+    test_inbox: Option<std::path::PathBuf>,
+    #[cfg(test)]
+    test_legacy: AtomicBool,
+    #[cfg(test)]
+    test_ack_delay: Duration,
     /// 进度事件高频，SQLite 写库按 transfer id 节流（毫秒时间戳）。
     progress_persist_at: Mutex<HashMap<String, u64>>,
     /// 传输测速埋点表（按 transfer id 索引，仅日志用）。
     perf: Mutex<HashMap<String, PerfSample>>,
     /// 保活服务当前期望状态（去重：期望值不变时不重复 start/stop，避免服务反复启停）
     keepalive_wanted: AtomicBool,
+    /// Android 原生接收器（前台服务内，47779）当前是否应保持运行。
+    /// 心跳优先对外广播 47779，避免主进程 HTTP 端口与原生离线端口来回漂移导致离线收不到。
+    #[cfg(target_os = "android")]
+    native_keepalive_running: AtomicBool,
 }
 
 /// 局域网互传服务（全局单例，懒初始化）
@@ -897,6 +993,16 @@ impl Clone for LanService {
 }
 
 static LAN_SERVICE: std::sync::OnceLock<LanService> = std::sync::OnceLock::new();
+
+impl LanInner {
+    fn advertised_http_port(&self) -> u16 {
+        #[cfg(target_os = "android")]
+        if self.native_keepalive_running.load(Ordering::SeqCst) {
+            return ANDROID_NATIVE_HTTP_PORT;
+        }
+        *self.http_port.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
 
 impl LanService {
     /// 获取单例（GUI 用，桌面与移动端均可；服务 exe 用 get_or_init_with_sink）
@@ -923,28 +1029,82 @@ impl LanService {
                     ip: detect_ip(),
                     port: 0,
                 };
-                LanService(Arc::new(LanInner {
-                    sink,
-                    info,
-                    devices: Mutex::new(HashMap::new()),
-                    transfers: Mutex::new(Vec::new()),
-                    controls: Mutex::new(HashMap::new()),
-                    running: AtomicBool::new(false),
-                    stop_tx: Mutex::new(None),
-                    http_port: Mutex::new(0),
-                    pending_pulls: Mutex::new(HashMap::new()),
-                    start_lock: tokio::sync::Mutex::new(()),
-                    progress_persist_at: Mutex::new(HashMap::new()),
-                    perf: Mutex::new(HashMap::new()),
-                    keepalive_wanted: AtomicBool::new(false),
-                }))
+                Self::new_with_info(sink, info)
             })
             .clone()
     }
 
+    fn new_with_info(sink: Arc<dyn LanEventSink>, info: LanSelfInfo) -> Self {
+        LanService(Arc::new(LanInner {
+            sink,
+            info,
+            devices: Mutex::new(HashMap::new()),
+            transfers: Mutex::new(Vec::new()),
+            controls: Mutex::new(HashMap::new()),
+            running: AtomicBool::new(false),
+            stop_tx: Mutex::new(None),
+            http_port: Mutex::new(0),
+            pending_pulls: Mutex::new(HashMap::new()),
+            start_lock: tokio::sync::Mutex::new(()),
+            transfer_write_locks: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            test_inbox: None,
+            #[cfg(test)]
+            test_legacy: AtomicBool::new(false),
+            #[cfg(test)]
+            test_ack_delay: Duration::ZERO,
+            progress_persist_at: Mutex::new(HashMap::new()),
+            perf: Mutex::new(HashMap::new()),
+            keepalive_wanted: AtomicBool::new(false),
+            #[cfg(target_os = "android")]
+            native_keepalive_running: AtomicBool::new(false),
+        }))
+    }
+
+    /// 测试用：构造一个不启动后台监听、接收目录固定为 inbox 的实例。
+    /// 互传的单元测试需要可控的落盘目录与「不真起 UDP/HTTP」的语义，走这个入口。
+    #[cfg(test)]
+    pub(super) fn new_for_test(name: &str, inbox: std::path::PathBuf) -> Self {
+        struct NullSink;
+        impl LanEventSink for NullSink {
+            fn emit(&self, _event: &str, _payload: serde_json::Value) {}
+            fn db_pool(&self) -> Option<sqlx::SqlitePool> {
+                None
+            }
+            fn notify(&self, _title: String, _body: String, _deep_link: String) {}
+        }
+        let info = LanSelfInfo {
+            id: name.to_string(),
+            name: name.to_string(),
+            platform: "Windows".into(),
+            ip: "127.0.0.1".into(),
+            port: 0,
+        };
+        LanService(Arc::new(LanInner {
+            sink: Arc::new(NullSink),
+            info,
+            devices: Mutex::new(HashMap::new()),
+            transfers: Mutex::new(Vec::new()),
+            controls: Mutex::new(HashMap::new()),
+            running: AtomicBool::new(false),
+            stop_tx: Mutex::new(None),
+            http_port: Mutex::new(0),
+            pending_pulls: Mutex::new(HashMap::new()),
+            start_lock: tokio::sync::Mutex::new(()),
+            transfer_write_locks: Mutex::new(HashMap::new()),
+            test_inbox: Some(inbox),
+            test_legacy: AtomicBool::new(false),
+            test_ack_delay: Duration::ZERO,
+            progress_persist_at: Mutex::new(HashMap::new()),
+            perf: Mutex::new(HashMap::new()),
+            keepalive_wanted: AtomicBool::new(false),
+            #[cfg(target_os = "android")]
+            native_keepalive_running: AtomicBool::new(false),
+        }))
+    }
+
     /// 已初始化则返回，否则报错（供命令使用，避免误创建无 AppHandle 的实例）
-    pub fn get() -> AppResult<Self> {
-        LAN_SERVICE
+    pub fn get() -> AppResult<Self> {        LAN_SERVICE
             .get()
             .cloned()
             .ok_or_else(|| AppError::Internal("局域网互传服务尚未启动".into()))
@@ -989,21 +1149,23 @@ impl LanService {
             return;
         };
         let elapsed = s.start.map(|t| t.elapsed()).unwrap_or_default();
-        let mb = size as f64 / 1_048_576.0;
+        let mb = s.bytes as f64 / 1_048_576.0;
         let speed = if elapsed.as_secs_f64() > 0.0 {
             mb / elapsed.as_secs_f64()
         } else {
             0.0
         };
+        let wait = if s.net.is_zero() { "未单独计时".to_string() } else { format!("{:.3}s", s.net.as_secs_f64()) };
         let line = format!(
-            "[lan-perf] {label} 完成 id={id} name={name} size={mb:.2}MB 片数={} 总耗时={:.2}s 平均={:.1}MB/s 磁盘={:.2}s 网络={:.2}s",
+            "[lan-perf] {label} 完成 id={id} name={name} 文件={size}B 本次={mb:.2}MiB 块数={} 总耗时={:.3}s 平均={:.1}MiB/s 本地文件I/O={:.3}s 传输等待={wait}",
             s.chunks,
             elapsed.as_secs_f64(),
             speed,
-            s.disk.as_secs_f64(),
-            s.net.as_secs_f64()
+            s.disk.as_secs_f64()
         );
         tracing::info!("{line}");
+        #[cfg(test)]
+        if self.0.test_inbox.is_some() { return; }
         append_perf_log(&line);
     }
 
@@ -1039,6 +1201,7 @@ impl LanService {
         {
             let me = me.clone();
             let mut rx = stop_rx.clone();
+            let connection_limit = Arc::new(tokio::sync::Semaphore::new(MAX_HTTP_CONNECTIONS));
             tokio::spawn(async move {
                 loop {
                     tokio::select! {
@@ -1046,10 +1209,26 @@ impl LanService {
                         accepted = listener.accept() => {
                             match accepted {
                                 Ok((stream, _)) => {
-                                    let me2 = me.clone();
-                                    tokio::spawn(async move {
-                                        me2.handle_http(stream).await;
-                                    });
+                                    if let Err(e) = stream.set_nodelay(true) {
+                                        tracing::debug!("[lan] 设置 TCP_NODELAY 失败: {e}");
+                                    }
+                                    match connection_limit.clone().try_acquire_owned() {
+                                        Ok(permit) => {
+                                            let me2 = me.clone();
+                                            tokio::spawn(async move {
+                                                let _permit = permit;
+                                                me2.handle_http(stream).await;
+                                            });
+                                        }
+                                        Err(_) => {
+                                            tracing::debug!("[lan] HTTP 并发连接已达上限");
+                                            let mut stream = stream;
+                                            tokio::spawn(async move {
+                                                respond(&mut stream, "503 Service Unavailable", "text/plain", b"server busy").await;
+                                                let _ = stream.shutdown().await;
+                                            });
+                                        }
+                                    }
                                 }
                                 Err(e) => tracing::warn!("[lan] accept 失败: {e}"),
                             }
@@ -1102,7 +1281,7 @@ impl LanService {
                         installation_id: me.0.info.id.clone(),
                         name: me.0.info.name.clone(),
                         platform: me.0.info.platform.clone(),
-                        port: *me.0.http_port.lock().unwrap_or_else(|e| e.into_inner()),
+                        port: me.0.advertised_http_port(),
                         ver: 5,
                         ip: None,
                         file_pull: true,
@@ -1172,7 +1351,7 @@ impl LanService {
                             if let Ok((n, addr)) = recv {
                                 if let Ok(hb) = serde_json::from_slice::<Heartbeat>(&buf[..n]) {
                                     // v5 增加跨重装的安装标识；保留旧客户端兼容。
-                                    if (hb.ver == 1 || hb.ver == 2 || hb.ver == 4 || hb.ver == 5)
+                                    if supports_heartbeat_version(hb.ver)
                                         && hb.id != me.0.info.id && hb.port > 0
                                     {
                                         let source_ip = addr.ip().to_string();
@@ -1204,7 +1383,7 @@ impl LanService {
                                                 installation_id: me.0.info.id.clone(),
                                                 name: me.0.info.name.clone(),
                                                 platform: me.0.info.platform.clone(),
-                                                port: *me.0.http_port.lock().unwrap_or_else(|e| e.into_inner()),
+                                                port: me.0.advertised_http_port(),
                                                 ver: if hb.ver >= 4 { hb.ver } else { 1 },
                                                 ip: Some(me.0.info.ip.clone()),
                                                 file_pull: true,
@@ -1255,6 +1434,8 @@ impl LanService {
         #[cfg(mobile)]
         {
             self.0.keepalive_wanted.store(false, Ordering::SeqCst);
+            #[cfg(target_os = "android")]
+            self.0.native_keepalive_running.store(false, Ordering::SeqCst);
             self.0.sink.stop_keepalive();
         }
     }
@@ -1294,10 +1475,16 @@ impl LanService {
         if !self.0.running.load(Ordering::SeqCst) { return; }
         let active = self.0.transfers.lock().unwrap_or_else(|e| e.into_inner())
             .iter().any(|t| t.status == LanTransferStatus::Receiving);
-        let need = active || (KEEPALIVE_BG_ENABLED.load(Ordering::SeqCst)
-            && !ANDROID_APP_FOREGROUND.load(Ordering::SeqCst));
-        if self.0.keepalive_wanted.swap(need, Ordering::SeqCst) == need { return; }
+        // 原生接收器在独立进程常驻：前台同样保持运行，统一在固定端口 47779 接收并写共享库，
+        // 避免前台用 47778、后台用 47779 造成对端缓存端口失效与通知通道割裂。
+        let need = active || KEEPALIVE_BG_ENABLED.load(Ordering::SeqCst)
+            || ANDROID_APP_FOREGROUND.load(Ordering::SeqCst);
+        if !need && !self.0.keepalive_wanted.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        self.0.keepalive_wanted.store(need, Ordering::SeqCst);
         if need {
+            self.0.native_keepalive_running.store(true, Ordering::SeqCst);
             self.0.sink.start_keepalive(
                 "本地互传运行中".into(),
                 "正在后台保持局域网连接，可继续传输文件".into(),
@@ -1305,6 +1492,7 @@ impl LanService {
                 ANDROID_NATIVE_HTTP_PORT,
             );
         } else {
+            self.0.native_keepalive_running.store(false, Ordering::SeqCst);
             self.0.sink.stop_keepalive();
         }
     }
@@ -1351,6 +1539,11 @@ impl LanService {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    fn transfer_by_id(&self, id: &str) -> Option<LanTransfer> {
+        self.0.transfers.lock().unwrap_or_else(|e| e.into_inner())
+            .iter().find(|t| t.id == id).cloned()
     }
 
     /// 从内存设备表移除指定设备（删除设备功能；DB 清理由命令层负责）。
@@ -1499,7 +1692,8 @@ impl LanService {
         self.0.sink.emit(event, serde_json::to_value(transfer).unwrap_or_default());
         // 关键状态点每次都落库；progress 高频，按 1 秒节流写一次断点。
         // done/cancelled 等关键事件不受节流影响，保证最终状态准确。
-        let is_progress = matches!(event, "lan-progress" | "lan-send-progress");
+        let is_progress = matches!(event, "lan-progress" | "lan-send-progress")
+            && transfer.status == LanTransferStatus::Receiving;
         let should_persist = if is_progress {
             let now = now_millis();
             let mut map = self.0.progress_persist_at.lock()
@@ -1512,9 +1706,10 @@ impl LanService {
                 }
             }
         } else {
+            self.0.progress_persist_at.lock().unwrap_or_else(|e| e.into_inner()).remove(&transfer.id);
             matches!(
                 event,
-                "lan-offer" | "lan-done" | "lan-received"
+                "lan-progress" | "lan-send-progress" | "lan-offer" | "lan-done" | "lan-received"
                     | "lan-cancelled" | "lan-paused" | "lan-resumed"
                     | "lan-send-start" | "lan-send-done"
             )
@@ -1654,15 +1849,30 @@ impl LanService {
         self.evaluate_keepalive();
     }
 
+    fn transfer_write_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.0.transfer_write_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lock) = locks.get(id).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        // 正在处理的 offer 可能尚未入表，锁的生命周期仅由持有者和等待者决定。
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(id.to_string(), Arc::downgrade(&lock));
+        lock
+    }
+
     fn patch_transfer<F: FnOnce(&mut LanTransfer)>(&self, id: &str, f: F) -> Option<LanTransfer> {
         let out = {
             let mut list = self.0.transfers.lock().unwrap_or_else(|e| e.into_inner());
             let t = list.iter_mut().find(|t| t.id == id)?;
+            let previous = t.status.clone();
             f(t);
-            Some(t.clone())
+            (t.clone(), previous != t.status)
         };
-        self.evaluate_keepalive();
-        out
+        if out.1 {
+            self.evaluate_keepalive();
+        }
+        Some(out.0)
     }
 
     fn inbox_dir(&self) -> AppResult<std::path::PathBuf> {
@@ -1675,7 +1885,10 @@ impl LanService {
     /// 按设备会话分目录：每个设备一个子文件夹，历史文件互不混杂。
     /// 老记录 session_key 为空时仍落 `lan-inbox` 根目录，保持兼容。
     fn inbox_dir_for(&self, session: &str) -> AppResult<std::path::PathBuf> {
+        #[cfg(not(test))]
         let base = crate::common::paths::lan_shared_dir().join("lan-inbox");
+        #[cfg(test)]
+        let base = self.0.test_inbox.clone().unwrap_or_else(|| crate::common::paths::lan_shared_dir().join("lan-inbox"));
         let dir = if session.trim().is_empty() {
             base
         } else {
@@ -1692,19 +1905,27 @@ impl LanService {
         // 避免每个分片重新 TCP 握手 + 慢启动（局域网 WiFi 下这是最大瓶颈）。
         let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
         let mut tmp = [0u8; 64 * 1024];
-        const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+        const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 
         loop {
+            let request_started = Instant::now();
             let head_end = loop {
                 if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
                     break pos + 4;
                 }
                 if buf.len() > 32 * 1024 { return; }
-                match tokio::time::timeout(IDLE_TIMEOUT, stream.read(&mut tmp)).await {
+                let remaining = HTTP_REQUEST_TIMEOUT.saturating_sub(request_started.elapsed());
+                if remaining.is_zero() { return; }
+                match tokio::time::timeout(IDLE_TIMEOUT.min(remaining), stream.read(&mut tmp)).await {
                     Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
                     Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
                 }
             };
+            if head_end > 32 * 1024 {
+                respond(&mut stream, "431 Request Header Fields Too Large", "text/plain", b"request headers too large").await;
+                let _ = stream.shutdown().await;
+                return;
+            }
             let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
             let mut lines = head.lines();
             let request_line = lines.next().unwrap_or("");
@@ -1712,13 +1933,24 @@ impl LanService {
             let method = parts.next().unwrap_or("").to_string();
             let target = parts.next().unwrap_or("").to_string();
             let mut content_len = 0usize;
+            let mut content_len_seen = false;
+            let mut invalid_headers = false;
             let mut close_after = false;
             for line in lines {
                 if let Some((k, v)) = line.split_once(':') {
                     let key = k.trim();
                     let value = v.trim();
                     if key.eq_ignore_ascii_case("content-length") {
-                        content_len = value.parse().unwrap_or(0);
+                        if content_len_seen {
+                            invalid_headers = true;
+                        }
+                        content_len_seen = true;
+                        match value.parse::<usize>() {
+                            Ok(length) => content_len = length,
+                            Err(_) => invalid_headers = true,
+                        }
+                    } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                        invalid_headers = true;
                     } else if key.eq_ignore_ascii_case("connection")
                         && value.eq_ignore_ascii_case("close")
                     {
@@ -1726,14 +1958,28 @@ impl LanService {
                     }
                 }
             }
+            if invalid_headers || content_len > MAX_HTTP_BODY_SIZE {
+                let (status, message): (&str, &[u8]) = if content_len > MAX_HTTP_BODY_SIZE {
+                    ("413 Payload Too Large", b"request body too large")
+                } else {
+                    ("400 Bad Request", b"invalid request headers")
+                };
+                respond(&mut stream, status, "text/plain", message).await;
+                let _ = stream.shutdown().await;
+                return;
+            }
             let needed = head_end.saturating_add(content_len);
             while buf.len() < needed {
-                match tokio::time::timeout(IDLE_TIMEOUT, stream.read(&mut tmp)).await {
+                let remaining = HTTP_REQUEST_TIMEOUT.saturating_sub(request_started.elapsed());
+                if remaining.is_zero() { return; }
+                match tokio::time::timeout(IDLE_TIMEOUT.min(remaining), stream.read(&mut tmp)).await {
                     Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
                     Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
                 }
             }
-            let body = buf[head_end..needed].to_vec();
+            // Keep the request body in the connection buffer. Chunk uploads can be
+            // several MiB, so copying it here needlessly doubles peak memory traffic.
+            let body = &buf[head_end..needed];
             let (path, query) = match target.split_once('?') {
                 Some((p, q)) => (p, Some(q)),
                 None => (target.as_str(), None),
@@ -1753,11 +1999,11 @@ impl LanService {
                         serde_json::to_vec(&info).unwrap_or_default(),
                     )
                 }
-                ("POST", "/offer") => self.handle_offer(&body).await,
-                ("POST", "/chunk") => self.handle_chunk(query, &body).await,
+                ("POST", "/offer") => self.handle_offer(body).await,
+                ("POST", "/chunk") => self.handle_chunk(query, body).await,
                 ("POST", "/done") => self.handle_done(query).await,
                 ("POST", "/cancel") => self.handle_remote_cancel(query),
-                ("POST", "/text") => self.handle_text(&body).await,
+                ("POST", "/text") => self.handle_text(body).await,
                 ("GET", "/health") => ("200 OK", "text/plain", b"ok".to_vec()),
                 _ => ("404 Not Found", "text/plain", b"not found".to_vec()),
             };
@@ -1780,7 +2026,32 @@ impl LanService {
         } else {
             payload.id
         };
+        if !is_safe_transfer_id(&id) {
+            return ("400 Bad Request", "text/plain", b"invalid transfer id".to_vec());
+        }
+        let _transfer_guard = self.transfer_write_lock(&id).lock_owned().await;
         let name = safe_file_name(&payload.name);
+        if let Some(existing) = self.transfer_by_id(&id) {
+            if existing.direction != "in" || existing.peer_id != payload.from_id
+                || existing.name != name || existing.size != payload.size
+            {
+                return ("409 Conflict", "text/plain", b"transfer id already in use".to_vec());
+            }
+            if existing.status == LanTransferStatus::Paused {
+                return ("423 Locked", "text/plain", b"transfer paused".to_vec());
+            }
+            if existing.status == LanTransferStatus::Done {
+                let completed_path = std::path::Path::new(&existing.path);
+                if std::fs::metadata(completed_path)
+                    .map(|meta| meta.len() == existing.size)
+                    .unwrap_or(false)
+                {
+                    let ack = OfferAck { ok: true, resume_from: Some(existing.size), stream: false };
+                    let body = serde_json::to_vec(&ack).unwrap_or_else(|_| br#"{"ok":true}"#.to_vec());
+                    return ("200 OK", "application/json", body);
+                }
+            }
+        }
         // v3：按对端会话分目录保存；老版 payload 无 session_key 时回退到「设备 ID 目录」。
         let raw_session = if payload.session_key.trim().is_empty() {
             payload.from_id.clone()
@@ -1799,21 +2070,15 @@ impl LanService {
         //   · 否则（老版 / 文件已改名 / 长度不匹配）→ 从 0 开始，清空残留。
         // 关键：老版 send_file 发的 chunk 用 append 语义，必须保持「offer 即清空」的行为，
         // 否则残留分片会被追加导致文件损坏。故 resume 只在 ver>=3 时生效。
-        let mut resume_from = 0u64;
-        if payload.ver >= 3 && payload.resume_from > 0 {
-            if let Ok(meta) = std::fs::metadata(&temp_path) {
-                if meta.len() >= payload.resume_from && meta.len() <= payload.size {
-                    resume_from = meta.len();
-                }
-            }
-        }
+        let part_len = std::fs::metadata(&temp_path).ok().map(|meta| meta.len());
+        let resume_from = resumable_offer_offset(payload.ver, payload.resume_from, payload.size, part_len);
         if resume_from == 0 {
             let _ = std::fs::remove_file(&temp_path);
             if let Err(e) = std::fs::File::create(&temp_path) {
                 return ("500 Internal Server Error", "text/plain", e.to_string().into_bytes());
             }
         }
-        let mut transfer = LanTransfer {
+        let transfer = LanTransfer {
             id: id.clone(),
             direction: "in".into(),
             peer_name: payload.from,
@@ -1827,19 +2092,19 @@ impl LanService {
             session_key: session,
             resumable: payload.ver >= 3,
         };
-        // 重连/续传再次收到 offer 时，保留已落盘的高水位进度，不要回退到 resume_from。
-        if let Some(prev) = self.0.transfers.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|t| t.id == id) {
-            if prev.received > transfer.received {
-                transfer.received = prev.received;
-            }
-        }
+        self.0.controls.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        self.perf_discard(&id);
+        self.perf_start(&id);
         self.upsert_transfer(transfer.clone());
         // 后台静默收：offer 到不弹确认，仅推事件给前端刷新进度；收完再发通知。
         self.emit_transfer(&transfer, "lan-offer");
         // 记录必须在 offer 阶段就可见：服务模式下 GUI 每 2s 从共享 DB 轮询，
         // 若等 done 才写 lan_message，大文件会出现“传完才冒出会话”的错觉。
         self.persist_received_message(&transfer).await;
-        let ack = OfferAck { ok: true, resume_from };
+        let stream = payload.ver >= 3;
+        #[cfg(test)]
+        let stream = stream && !self.0.test_legacy.load(Ordering::Relaxed);
+        let ack = OfferAck { ok: true, resume_from: Some(resume_from), stream };
         let body = serde_json::to_vec(&ack).unwrap_or_else(|_| br#"{"ok":true}"#.to_vec());
         ("200 OK", "application/json", body)
     }
@@ -1881,7 +2146,9 @@ impl LanService {
                 return ("500 Internal Server Error", "text/plain", b"message not persisted".to_vec());
             }
         };
-        self.0.sink.emit("lan-text", serde_json::to_value(&msg).unwrap_or_default());
+        if inserted {
+            self.0.sink.emit("lan-text", serde_json::to_value(&msg).unwrap_or_default());
+        }
         // 服务模式已在同一事务写入通知队列；移动端由原生插件弹通知。
         if inserted && !self.0.sink.queues_text_notifications() {
             self.0.sink.notify(
@@ -1902,10 +2169,37 @@ impl LanService {
             ),
             _ => return ("400 Bad Request", "text/plain", b"missing id".to_vec()),
         };
-        let (path, size) = match self.patch_transfer(&id, |t| {}) {
-            Some(t) if t.direction == "in" => (std::path::PathBuf::from(t.path), t.size),
+        if !is_safe_transfer_id(&id) {
+            return ("400 Bad Request", "text/plain", b"invalid transfer id".to_vec());
+        }
+        match self.transfer_by_id(&id) {
+            Some(t) if t.direction == "in" && matches!(t.status, LanTransferStatus::Receiving | LanTransferStatus::Paused) => {}
+            Some(_) => return ("409 Conflict", "text/plain", b"transfer is not receiving".to_vec()),
+            None => return ("404 Not Found", "text/plain", b"unknown transfer".to_vec()),
+        }
+        let _transfer_guard = self.transfer_write_lock(&id).lock_owned().await;
+        if self.wait_if_paused(&id).await.is_err() {
+            return ("409 Conflict", "text/plain", b"transfer was cancelled".to_vec());
+        }
+        let (path, size, received) = match self.transfer_by_id(&id) {
+            Some(t) if t.direction == "in" && t.status == LanTransferStatus::Receiving => {
+                (std::path::PathBuf::from(t.path), t.size, t.received)
+            }
             _ => return ("404 Not Found", "text/plain", b"unknown transfer".to_vec()),
         };
+        if self.control_snapshot(&id).cancelled {
+            return ("409 Conflict", "text/plain", b"transfer was cancelled".to_vec());
+        }
+        if body.len() > CHUNK_SIZE {
+            return ("413 Payload Too Large", "text/plain", b"chunk too large".to_vec());
+        }
+        if !chunk_fits_transfer(size, received, offset, body.len(), resumable) {
+            return (
+                "416 Range Not Satisfiable",
+                "text/plain",
+                b"chunk exceeds file size".to_vec(),
+            );
+        }
         use std::io::{Seek, SeekFrom, Write};
         let w0 = Instant::now();
         let write_result = if resumable {
@@ -1914,16 +2208,16 @@ impl LanService {
             std::fs::OpenOptions::new()
                 .write(true)
                 .open(&path)
-                .and_then(|mut f| {
-                    f.seek(SeekFrom::Start(offset))?;
-                    f.write_all(body)
+                .and_then(|mut file| {
+                    file.seek(SeekFrom::Start(offset))?;
+                    file.write_all(body)
                 })
         } else {
             // 老版发送端：offer 已清空 .part，分片按到达顺序 append（忽略 offset）。
             std::fs::OpenOptions::new()
                 .append(true)
                 .open(&path)
-                .and_then(|mut f| f.write_all(body))
+                .and_then(|mut file| file.write_all(body))
         };
         if let Err(e) = write_result {
             return ("500 Internal Server Error", "text/plain", e.to_string().into_bytes());
@@ -1934,14 +2228,9 @@ impl LanService {
         let received = if resumable {
             offset.saturating_add(body.len() as u64)
         } else {
-            self.list_transfers().iter().find(|t| t.id == id).map(|t| t.received).unwrap_or(0)
-                .saturating_add(body.len() as u64)
+            received.saturating_add(body.len() as u64)
         };
-        self.patch_transfer(&id, |t| {
-            // 取高水位：分片乱序/重传时进度只能前进，不能倒退。
-            t.received = t.received.max(received).min(size);
-        });
-        if let Some(t) = self.patch_transfer(&id, |_| {}) {
+        if let Some(t) = self.patch_transfer(&id, |t| t.received = received) {
             self.emit_transfer(&t, "lan-progress");
         }
         ("200 OK", "application/json", br#"{"ok":true}"#.to_vec())
@@ -1954,11 +2243,17 @@ impl LanService {
             Some(id) => id,
             None => return ("400 Bad Request", "text/plain", b"missing id".to_vec()),
         };
+        if !is_safe_transfer_id(&id) {
+            return ("400 Bad Request", "text/plain", b"invalid transfer id".to_vec());
+        }
         if let Some(t) = self.patch_transfer(&id, |t| {
-            if t.direction == "in" && t.status == LanTransferStatus::Receiving {
+            if t.status != LanTransferStatus::Done {
                 t.status = LanTransferStatus::Cancelled;
             }
         }) {
+            if t.status == LanTransferStatus::Done {
+                return ("200 OK", "application/json", br#"{"ok":true}"#.to_vec());
+            }
             self.set_cancelled(&id);
             self.perf_discard(&id);
             self.emit_transfer(&t, "lan-cancelled");
@@ -1971,34 +2266,54 @@ impl LanService {
             Some(id) => id,
             None => return ("400 Bad Request", "text/plain", b"missing id".to_vec()),
         };
+        if !is_safe_transfer_id(&id) {
+            return ("400 Bad Request", "text/plain", b"invalid transfer id".to_vec());
+        }
+        let _transfer_guard = self.transfer_write_lock(&id).lock_owned().await;
         // 先从记录里读出临时路径与目标路径，再落盘改名（避免在闭包里给外部变量赋值）
-        let (temp, final_path, final_name) = {
+        let (temp, final_name, expected_size, received) = {
             let list = self.0.transfers.lock().unwrap_or_else(|e| e.into_inner());
             let t = match list.iter().find(|t| t.id == id) {
                 Some(t) => t,
                 None => return ("404 Not Found", "text/plain", b"unknown transfer".to_vec()),
             };
+            if t.direction != "in" {
+                return ("409 Conflict", "text/plain", b"transfer is not receiving".to_vec());
+            }
+            if t.status == LanTransferStatus::Done {
+                return ("200 OK", "application/json", br#"{"ok":true}"#.to_vec());
+            }
+            if t.status != LanTransferStatus::Receiving {
+                return ("409 Conflict", "text/plain", b"transfer is not receiving".to_vec());
+            }
             let temp = std::path::PathBuf::from(&t.path);
-            let final_path = temp
-                .parent()
-                .map(|p| unique_incoming_path(p, &t.name))
-                .unwrap_or_else(|| unique_incoming_path(std::path::Path::new("."), &t.name));
-            let final_name = final_path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| t.name.clone());
-            (temp, final_path, final_name)
+            (temp, t.name.clone(), t.size, t.received)
         };
-        if let Err(e) = std::fs::rename(&temp, &final_path) {
-            return ("500 Internal Server Error", "text/plain", e.to_string().into_bytes());
+        let file_len = match std::fs::metadata(&temp) {
+            Ok(metadata) => metadata.len(),
+            Err(e) => return ("500 Internal Server Error", "text/plain", e.to_string().into_bytes()),
+        };
+        if self.control_snapshot(&id).cancelled
+            || !received_file_is_complete(expected_size, received, file_len)
+        {
+            return (
+                "409 Conflict",
+                "text/plain",
+                b"received file size does not match offer".to_vec(),
+            );
         }
+        let parent = temp.parent().unwrap_or_else(|| std::path::Path::new("."));
+        let final_path = match commit_incoming_file(&temp, parent, &final_name) {
+            Ok(path) => path,
+            Err(e) => return ("500 Internal Server Error", "text/plain", e.to_string().into_bytes()),
+        };
         if let Some(t) = self.patch_transfer(&id, |t| {
             t.path = final_path.to_string_lossy().to_string();
             t.status = LanTransferStatus::Done;
             t.received = t.size;
         }) {
             self.emit_transfer(&t, "lan-done");
-            self.perf_finish(&t.id, "push接收", &t.name, t.size);
+            self.perf_finish(&t.id, "接收", &t.name, t.size);
             // 后台静默收策略：文件完整落盘后才通知（桌面 toast / 移动端原生通知），
             // 通知层监听 lan-received 事件，payload 自带 transferId 供 deep-link 定位。
             // V2：同时写入 SQLite 消息表，用户稍后打开 JC Shell 能从库中看到这条历史。
@@ -2191,6 +2506,7 @@ impl LanService {
         };
         client
             .post(format!("{base}/text"))
+            .timeout(Duration::from_secs(10))
             .json(&payload)
             .send()
             .await
@@ -2236,7 +2552,7 @@ impl LanService {
 
     /// 取消传输。发送端会通知对端；接收端保留 .part 供续传。
     pub async fn cancel_transfer(&self, id: &str) -> AppResult<()> {
-        let t = self.list_transfers().into_iter().find(|t| t.id == id)
+        let t = self.transfer_by_id(id)
             .ok_or_else(|| AppError::NotFound("传输记录不存在".into()))?;
         if t.status == LanTransferStatus::Done {
             return Err(AppError::Validation("已完成的传输无法取消".into()));
@@ -2262,7 +2578,7 @@ impl LanService {
 
     /// 暂停传输（仅内存标志；分片循环在下一片前挂起）
     pub fn pause_transfer(&self, id: &str) -> AppResult<()> {
-        let t = self.list_transfers().into_iter().find(|t| t.id == id)
+        let t = self.transfer_by_id(id)
             .ok_or_else(|| AppError::NotFound("传输记录不存在".into()))?;
         if t.status != LanTransferStatus::Receiving {
             return Err(AppError::Validation("只有传输中的任务可以暂停".into()));
@@ -2280,7 +2596,7 @@ impl LanService {
 
     /// 恢复暂停的传输
     pub fn resume_transfer(&self, id: &str) -> AppResult<()> {
-        let t = self.list_transfers().into_iter().find(|t| t.id == id)
+        let t = self.transfer_by_id(id)
             .ok_or_else(|| AppError::NotFound("传输记录不存在".into()))?;
         if t.status != LanTransferStatus::Paused {
             return Err(AppError::Validation("该任务未处于暂停状态".into()));
@@ -2300,7 +2616,7 @@ impl LanService {
     /// 断点续传：从失败/中断处重发同一文件。
     /// 使用原 transfer id 与已发送字节作为 resume_from，对端 v3 会保留 .part 并从该偏移继续写。
     pub async fn retry_transfer(&self, id: &str) -> AppResult<LanTransfer> {
-        let t = self.list_transfers().into_iter().find(|t| t.id == id)
+        let t = self.transfer_by_id(id)
             .ok_or_else(|| AppError::NotFound("传输记录不存在".into()))?;
         if t.direction != "out" {
             return Err(AppError::Validation("仅发送任务支持续传".into()));
@@ -2339,6 +2655,8 @@ impl LanService {
             if succeeded {
                 x.status = LanTransferStatus::Done;
                 x.received = x.size;
+            } else if self.control_snapshot(id).cancelled {
+                x.status = LanTransferStatus::Cancelled;
             } else if was_pending {
                 x.status = LanTransferStatus::Pending;
             } else {
@@ -2394,9 +2712,10 @@ impl LanService {
         self.emit_transfer(&transfer, "lan-send-start");
         let direct = match self.resolve_base(&device, &client).await {
             Ok(base) => Some(base),
-            Err(_) if device.file_pull && device.platform == "Android"
+            Err(_) if supports_mobile_pull(&device.platform, device.file_pull)
                 && now_millis().saturating_sub(device.last_seen)
                     < peer_device_ttl_millis(&device.platform) => None,
+            Err(e) if self.control_snapshot(&id).cancelled => return Err(e),
             Err(_) if pending.is_none() => {
                 let item = crate::services::lan_outbox::enqueue(
                     device.id.clone(),
@@ -2443,6 +2762,7 @@ impl LanService {
             Some(base) => self.push_file(&client, &base, &file_path, &offer, 0).await,
             None => match self.queue_file_pull(&device, file_path, offer).await {
                 Ok(()) => Ok(()),
+                Err(error) if self.control_snapshot(&id).cancelled => Err(error),
                 Err(_) if pending.is_none() => {
                     let item = crate::services::lan_outbox::enqueue(
                         device.id.clone(),
@@ -2469,6 +2789,8 @@ impl LanService {
             if succeeded {
                 t.status = LanTransferStatus::Done;
                 t.received = size;
+            } else if self.control_snapshot(&id).cancelled {
+                t.status = LanTransferStatus::Cancelled;
             } else {
                 t.status = if pending.is_some() { LanTransferStatus::Pending } else { LanTransferStatus::Failed };
             }
@@ -2500,8 +2822,12 @@ impl LanService {
             return Err(AppError::Http(format!("对端拒绝接收: {}", resp.status())));
         }
         // v3 应答给出接收端实际续传偏移；老版返回 {"ok":true} → 解析为 0。
-        let ack: OfferAck = resp.json().await.unwrap_or(OfferAck { ok: true, resume_from: 0 });
-        let mut sent = ack.resume_from.max(requested_offset);
+        let ack: OfferAck = resp.json().await.unwrap_or(OfferAck {
+            ok: true,
+            resume_from: None,
+            stream: false,
+        });
+        let mut sent = resumable_offer_offset(offer.ver, requested_offset, offer.size, ack.resume_from);
 
         // 2) 分片流式上传（从续传偏移开始读）
         use tokio::io::AsyncSeekExt;
@@ -2523,7 +2849,9 @@ impl LanService {
             let n0 = Instant::now();
             // v3 是覆盖写语义，同一 offset 重试不会重复追加；手机切后台/前台时
             // 47779 服务瞬时切换最容易让单片请求失败，这里做短重试并把错误链展开。
-            let body = buf[..n].to_vec();
+            // Bytes is reference-counted, so retries reuse the same allocation instead
+            // of copying a full chunk for every attempt.
+            let body = Bytes::copy_from_slice(&buf[..n]);
             let mut last_error = String::new();
             let mut resp = None;
             for attempt in 0..3u8 {
@@ -2557,13 +2885,27 @@ impl LanService {
         if self.control_snapshot(id).cancelled {
             return Err(AppError::Validation("传输已取消".into()));
         }
-        let resp = client
-            .post(format!("{base}/done?id={id}"))
-            .send()
-            .await
-            .map_err(|e| AppError::Http(format!("收尾失败: {e}")))?;
-        if !resp.status().is_success() {
-            return Err(AppError::Http("对端收尾失败".into()));
+        let mut done = false;
+        let mut last_done_error = String::new();
+        for attempt in 0..3u8 {
+            match client.post(format!("{base}/done?id={id}")).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    done = true;
+                    break;
+                }
+                Ok(resp) => {
+                    return Err(AppError::Http(format!("对端收尾失败: {}", resp.status())));
+                }
+                Err(error) => {
+                    last_done_error = describe_http_error(&error);
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_millis(200 * (attempt as u64 + 1))).await;
+                    }
+                }
+            }
+        }
+        if !done {
+            return Err(AppError::Http(format!("收尾失败（已重试 3 次）: {last_done_error}")));
         }
 
         self.perf_finish(id, "push发送", &offer.name, offer.size);
@@ -2623,6 +2965,115 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        chunk_fits_transfer, commit_incoming_file, is_safe_transfer_id, received_file_is_complete,
+        resolve_offer_offset, resumable_offer_offset, supports_heartbeat_version,
+    };
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn test_dir() -> std::path::PathBuf {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("jc-lan-test-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn transfer_id_is_limited_to_safe_filename_characters() {
+        assert!(is_safe_transfer_id("0123456789abcdef0123456789abcdef"));
+        assert!(is_safe_transfer_id("legacy_id-1"));
+        assert!(!is_safe_transfer_id(""));
+        assert!(!is_safe_transfer_id("../outside"));
+        assert!(!is_safe_transfer_id("C:stream"));
+        assert!(!is_safe_transfer_id(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn heartbeat_versions_one_through_five_are_supported() {
+        for version in 1..=5 {
+            assert!(supports_heartbeat_version(version), "version {version}");
+        }
+        assert!(!supports_heartbeat_version(0));
+        assert!(!supports_heartbeat_version(6));
+    }
+
+    #[test]
+    fn chunk_range_must_fit_declared_file_size() {
+        assert!(chunk_fits_transfer(10, 4, 4, 6, true));
+        assert!(chunk_fits_transfer(10, 10, 4, 6, true));
+        assert!(!chunk_fits_transfer(10, 4, 5, 1, true));
+        assert!(!chunk_fits_transfer(10, 4, 5, 6, true));
+        assert!(chunk_fits_transfer(10, 4, 0, 6, false));
+        assert!(!chunk_fits_transfer(10, 8, 0, 3, false));
+        assert!(!chunk_fits_transfer(10, 0, u64::MAX, 1, true));
+    }
+
+    #[test]
+    fn completion_requires_matching_received_and_disk_sizes() {
+        assert!(received_file_is_complete(10, 10, 10));
+        assert!(!received_file_is_complete(10, 9, 10));
+        assert!(!received_file_is_complete(10, 10, 9));
+        assert!(!received_file_is_complete(10, 11, 11));
+    }
+
+    #[test]
+    fn resume_progress_comes_from_the_part_file_and_requested_offset() {
+        assert_eq!(resumable_offer_offset(3, 0, 100, Some(80)), 0);
+        assert_eq!(resumable_offer_offset(3, 40, 100, Some(80)), 80);
+        assert_eq!(resumable_offer_offset(3, 90, 100, Some(80)), 0);
+        assert_eq!(resumable_offer_offset(3, 40, 100, None), 0);
+        assert_eq!(resumable_offer_offset(2, 40, 100, Some(80)), 0);
+    }
+
+    #[test]
+    fn legacy_offer_without_confirmation_restarts_at_zero() {
+        assert_eq!(resolve_offer_offset(Some(0), 100), 0);
+        assert_eq!(resolve_offer_offset(Some(60), 100), 60);
+        assert_eq!(resolve_offer_offset(None, 100), 0);
+        assert_eq!(resolve_offer_offset(Some(120), 100), 0);
+    }
+
+    #[test]
+    fn mobile_pull_requires_an_advertised_receiver() {
+        assert!(super::supports_mobile_pull("HarmonyOS", true));
+        assert!(super::supports_mobile_pull("android", true));
+        assert!(!super::supports_mobile_pull("HarmonyOS", false));
+        assert!(!super::supports_mobile_pull("Windows", true));
+    }
+
+    #[test]
+    fn concurrent_same_name_commits_never_replace_existing_file() {
+        let dir = test_dir();
+        let first_temp = dir.join("first.part");
+        let second_temp = dir.join("second.part");
+        std::fs::write(&first_temp, b"first").unwrap();
+        std::fs::write(&second_temp, b"second").unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let first_barrier = barrier.clone();
+        let first_dir = dir.clone();
+        let first_thread = std::thread::spawn(move || {
+            first_barrier.wait();
+            commit_incoming_file(&first_temp, &first_dir, "report.txt").unwrap()
+        });
+        let second_barrier = barrier.clone();
+        let second_dir = dir.clone();
+        let second_thread = std::thread::spawn(move || {
+            second_barrier.wait();
+            commit_incoming_file(&second_temp, &second_dir, "report.txt").unwrap()
+        });
+        let first = first_thread.join().unwrap();
+        let second = second_thread.join().unwrap();
+
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(first).unwrap(), b"first");
+        assert_eq!(std::fs::read(second).unwrap(), b"second");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
 
 fn parse_query(query: Option<&str>) -> Option<HashMap<String, String>> {

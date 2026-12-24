@@ -1033,6 +1033,25 @@ fn delete_local_path_inner(path: String) -> AppResult<()> {
     }
 }
 
+/// 在本机创建空文件或目录（本地窗格新建用；不依赖 SSH 会话句柄）
+#[tauri::command]
+pub async fn create_local_path(path: String, is_dir: bool) -> AppResult<()> {
+    crate::common::blocking::run(move || {
+        if is_dir {
+            std::fs::create_dir_all(&path)
+                .map_err(|e| AppError::Io(std::io::Error::new(e.kind(), format!("创建目录失败 {path}: {e}"))))
+        } else {
+            if std::fs::metadata(&path).is_ok() {
+                return Err(AppError::Validation(format!("文件已存在: {path}")));
+            }
+            std::fs::File::create(&path)
+                .map_err(|e| AppError::Io(std::io::Error::new(e.kind(), format!("创建文件失败 {path}: {e}"))))
+                .map(|_| ())
+        }
+    })
+    .await
+}
+
 /// 弹出系统文件夹选择对话框（目录下载选本地落点；取消返回 null）
 #[tauri::command]
 pub fn pick_folder_path(title: String) -> AppResult<Option<String>> {
@@ -1130,6 +1149,48 @@ pub async fn write_remote_file(
     };
     let ssh = ssh_handle.ok_or_else(|| AppError::Ssh("会话未连接".into()))?;
     ssh.write_file_text(&path, &content, &encoding).await
+}
+
+/// 读取本地文件原始字节（编辑器本地窗格专用）。
+///
+/// SFTP 页面的本地窗格只有占位 sessionId，后端会话表里不存在对应句柄，
+/// 不能走 `read_remote_file`（会被判为「会话未连接」）；这里直接读本机文件系统。
+/// 大文件先查大小再拒，避免把整个文件读进内存后才报错。
+#[tauri::command]
+pub async fn read_local_file_bytes(
+    path: String,
+    max_bytes: Option<u64>,
+) -> AppResult<Vec<u8>> {
+    crate::common::blocking::run(move || {
+        let max = max_bytes.unwrap_or(16 * 1024 * 1024);
+        let meta = std::fs::metadata(&path).map_err(|e| {
+            AppError::Io(std::io::Error::new(e.kind(), format!("无法读取文件信息 {path}: {e}")))
+        })?;
+        if meta.len() > max {
+            return Err(AppError::Validation(format!(
+                "文件过大（{} 字节），超出编辑器上限",
+                meta.len()
+            )));
+        }
+        std::fs::read(&path)
+            .map_err(|e| AppError::Io(std::io::Error::new(e.kind(), format!("读取本地文件失败 {path}: {e}"))))
+    })
+    .await
+}
+
+/// 按指定编码把文本写回本地文件（编辑器本地窗格保存用；encoding 为 WHATWG 标签如 utf-8/gbk）
+#[tauri::command]
+pub async fn write_local_file(
+    path: String,
+    content: String,
+    encoding: String,
+) -> AppResult<()> {
+    crate::common::blocking::run(move || {
+        let bytes = crate::services::ssh::transfer::encode_text(&content, &encoding);
+        std::fs::write(&path, &bytes)
+            .map_err(|e| AppError::Io(std::io::Error::new(e.kind(), format!("写入本地文件失败 {path}: {e}"))))
+    })
+    .await
 }
 
 // ===== 压缩/解压（依赖目标机器上的常见工具：7z/7za/zip/unzip/tar/xz/gzip/bzip2/unrar；按检测结果选通道） =====
