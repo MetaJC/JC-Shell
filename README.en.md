@@ -173,6 +173,9 @@ jc-shell/
 │   ├── app-icon-mobile.png       # mobile icon
 │   ├── app-icon-mobile-src.png   # mobile icon source
 │   └── taskbar-source.png        # taskbar icon source
+├── jc-lan-service/               # offline LAN background receiver (standalone Rust binary reusing the GUI LAN core)
+│   ├── src/main.rs              # service main (Windows service / macOS agent / session notifier)
+│   └── Cargo.toml               # service crate dependencies
 ├── scripts/                      # build / release scripts (Node ESM)
 │   ├── android-signing.mjs       # Android signing config
 │   ├── android-sign-prod.mjs     # Android production signing

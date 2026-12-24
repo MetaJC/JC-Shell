@@ -170,6 +170,9 @@ jc-shell/
 │   ├── app-icon-mobile.png       # 移动端图标
 │   ├── app-icon-mobile-src.png   # 移动端图标源图
 │   └── taskbar-source.png        # 任务栏图标源图
+├── jc-lan-service/               # 局域网离线接收后台服务（独立 Rust 二进制，复用 GUI 局域网内核）
+│   ├── src/main.rs              # 服务主程序（Windows 系统服务 / macOS agent / 用户会话通知器）
+│   └── Cargo.toml               # 服务 crate 依赖配置
 ├── scripts/                      # 构建 / 发布脚本（Node ESM）
 │   ├── android-signing.mjs       # Android 签名配置处理
 │   ├── android-sign-prod.mjs     # Android 生产签名
